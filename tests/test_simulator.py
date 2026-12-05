@@ -155,7 +155,8 @@ def test_deterministic_simulation_substitutions_and_conservation(tmp_path: Path)
     assert r1["inventory_conservation"]["conserved"] is True
     assert r1["inventory_conservation"]["ending_reserved"] == 0
     assert r1["inventory_conservation"]["min_on_hand"] >= 0
-    assert r1["metrics"]["fulfilled_units"] == r1["inventory_conservation"]["sold_units"]
+    assert r1["metrics"]["physical_units_sold"] == r1["inventory_conservation"]["sold_units"]
+    assert r1["metrics"]["requested_units_fulfilled"] + r1["metrics"]["unmet_units"] == r1["metrics"]["requested_units"]
     assert r1["metrics"]["wastage_units"] == r1["inventory_conservation"]["expired_units"]
     assert r1["metrics"]["substitution_offers"] >= 0
 
@@ -173,5 +174,7 @@ def test_simulation_exercises_substitutions_under_high_demand(tmp_path: Path) ->
     )
     assert res["metrics"]["stockout_events"] > 0
     assert res["metrics"]["substitution_offers"] > 0
-    assert res["metrics"]["substituted_units"] > 0
+    assert res["metrics"]["substituted_physical_units"] > 0
+    assert res["metrics"]["requested_units_fulfilled"] + res["metrics"]["unmet_units"] == res["metrics"]["requested_units"]
+    assert res["metrics"]["physical_units_sold"] == res["inventory_conservation"]["sold_units"]
     assert res["inventory_conservation"]["conserved"] is True

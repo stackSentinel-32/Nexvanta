@@ -104,3 +104,12 @@ Run a 2-day smoke test or a 30-day dark store simulation:
 python -m src.simulator smoke
 python -m src.simulator run --stores 1 --days 30 --seed 42
 ```
+
+## Stage 06: Stockout Risk Prediction
+
+Predict SKU stockout risk or evaluate chronological snapshots on the simulation database:
+
+```powershell
+python -m src.risk predict --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
+python -m src.risk evaluate --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizons 6 12 24
+```

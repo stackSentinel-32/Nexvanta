@@ -220,8 +220,10 @@ def run_simulation(
     stats = {
         "requested_units": 0,
         "direct_fulfilled_units": 0,
-        "substituted_units": 0,
-        "fulfilled_units": 0,
+        "substituted_physical_units": 0,
+        "substituted_requested_units": 0,
+        "physical_units_sold": 0,
+        "requested_units_fulfilled": 0,
         "unmet_units": 0,
         "lost_sales_value": 0.0,
         "revenue": 0.0,
@@ -442,10 +444,13 @@ def run_simulation(
                 for it in item_records:
                     orig_sku = sku_map[it["requested_sku_id"]]
                     if it["is_substituted"]:
-                        stats["substituted_units"] += it["fulfilled_qty"]
+                        stats["substituted_physical_units"] += it["fulfilled_qty"]
+                        stats["substituted_requested_units"] += it["requested_qty"]
+                        stats["requested_units_fulfilled"] += it["requested_qty"]
                     else:
                         stats["direct_fulfilled_units"] += it["fulfilled_qty"]
-                    stats["fulfilled_units"] += it["fulfilled_qty"]
+                        stats["requested_units_fulfilled"] += it["fulfilled_qty"]
+                    stats["physical_units_sold"] += it["fulfilled_qty"]
                     stats["unmet_units"] += it["unmet_qty"]
                     stats["lost_sales_value"] += it["unmet_qty"] * orig_sku["price"]
 
@@ -523,9 +528,11 @@ def run_simulation(
         },
         "metrics": {
             "requested_units": stats["requested_units"],
-            "fulfilled_units": stats["fulfilled_units"],
+            "requested_units_fulfilled": stats["requested_units_fulfilled"],
+            "physical_units_sold": stats["physical_units_sold"],
             "direct_fulfilled_units": stats["direct_fulfilled_units"],
-            "substituted_units": stats["substituted_units"],
+            "substituted_physical_units": stats["substituted_physical_units"],
+            "substituted_requested_units": stats["substituted_requested_units"],
             "unmet_units": stats["unmet_units"],
             "lost_sales_value": round(stats["lost_sales_value"], 2),
             "total_orders": stats["total_orders"],
