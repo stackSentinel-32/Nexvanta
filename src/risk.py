@@ -15,12 +15,15 @@ import json
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 from src.database import get_connection
+from src.recommendation import recommend_substitutes
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "dataset" / "synthetic" / "dark_store_1s_30d_seed42.sqlite"
@@ -298,7 +301,7 @@ def compute_classification_and_shortage_metrics(
     actual_shortage_hrs: np.ndarray,
     pred_shortage_hrs: np.ndarray,
 ) -> dict[str, Any]:
-    """Compute precision, recall, F1, and shortage MAE on true-positive stockouts."""
+    """Compute precision, recall, F1, and shortage MAE (hours from snapshot) on true positives."""
     tp = int(np.sum((y_true == 1) & (y_pred == 1)))
     fp = int(np.sum((y_true == 0) & (y_pred == 1)))
     fn = int(np.sum((y_true == 1) & (y_pred == 0)))
@@ -404,6 +407,463 @@ def evaluate_risk_predictions(
     return eval_out
 
 
+# ---------------------------------------------------------------------------
+# Stage 07: Cascading Stockout Prediction
+# ---------------------------------------------------------------------------
+
+
+def _build_catalog_and_substitutes(
+    conn: sqlite3.Connection,
+    top_k_substitutes: int = 3,
+    similarity_fn: Callable[[str, list[str]], list[float]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
+    """Load catalog from SQLite and precompute compatible Stage 04 substitutes per SKU."""
+    rows = conn.execute("SELECT * FROM products ORDER BY sku_id").fetchall()
+    catalog: list[dict[str, Any]] = []
+    for r in rows:
+        catalog.append(
+            {
+                "product_id": r["sku_id"],
+                "name": r["name"],
+                "category": r["category"],
+                "product_type": r["product_type"],
+                "brand": r["brand"],
+                "quantity": float(r["quantity"]),
+                "price": float(r["price"]),
+                "cost": float(r["cost"]),
+                "dietary_tags": json.loads(r["dietary_tags"]),
+                "shelf_life_days": int(r["shelf_life_days"]),
+                "reorder_point": int(r["reorder_point"]),
+                "text": r["text"],
+            }
+        )
+
+    if not catalog:
+        return [], {}
+
+    if similarity_fn is None:
+        texts = [item["text"] for item in catalog]
+        vec = TfidfVectorizer()
+        mat = vec.fit_transform(texts)
+        text_to_row = {t: i for i, t in enumerate(texts)}
+
+        def _cached_sim(req_text: str, cand_texts: list[str]) -> list[float]:
+            if not cand_texts:
+                return []
+            r_idx = text_to_row.get(req_text)
+            r_vec = mat[r_idx : r_idx + 1] if r_idx is not None else vec.transform([req_text])
+            sims = []
+            for ct in cand_texts:
+                c_idx = text_to_row.get(ct)
+                c_vec = mat[c_idx : c_idx + 1] if c_idx is not None else vec.transform([ct])
+                val = float(cosine_similarity(r_vec, c_vec)[0, 0])
+                sims.append(max(0.0, min(1.0, val)))
+            return sims
+
+        similarity_fn = _cached_sim
+
+    unbounded_inv = {item["product_id"]: 100_000 for item in catalog}
+    sub_map: dict[str, list[dict[str, Any]]] = {}
+    for item in catalog:
+        recs = recommend_substitutes(
+            requested_product=item,
+            candidates=catalog,
+            inventory=unbounded_inv,
+            constraints={"requested_units": 1, "allow_multipack": True},
+            similarity_fn=similarity_fn,
+            top_k=top_k_substitutes,
+        )
+        sub_map[item["product_id"]] = recs
+    return catalog, sub_map
+
+
+def _consume_fifo(batches: list[dict[str, float]], needed: float) -> tuple[list[dict[str, float]], float]:
+    """Consume up to `needed` physical units FIFO; return (remaining_batches, consumed)."""
+    consumed = 0.0
+    rem = needed
+    for b in batches:
+        if rem <= 0:
+            break
+        take = min(b["qty"], rem)
+        b["qty"] -= take
+        rem -= take
+        consumed += take
+    return [b for b in batches if b["qty"] > 0], consumed
+
+
+def predict_cascading_risk(
+    conn: sqlite3.Connection,
+    store_id: str,
+    as_of_hour: float,
+    horizon_hours: int = 24,
+    n_scenarios: int = 200,
+    seed: int = 42,
+    substitute_acceptance_prob: float = 0.65,
+    max_cascade_depth: int = 3,
+    top_k_substitutes: int = 3,
+    similarity_fn: Callable[[str, list[str]], list[float]] | None = None,
+) -> dict[str, Any]:
+    """Compare independent vs cascade-aware stockout risk using matched demand scenarios.
+
+    `substitute_acceptance_prob` is a configurable synthetic customer-choice assumption,
+    not derived from ESCI similarity scores. Enforces bounded iterations, cycle
+    prevention, multi-pack physical accounting, and explicit demand conservation.
+    """
+    demand_df = extract_hourly_requested_demand(conn, store_id, as_of_hour)
+    batches_by_sku, scheduled_by_sku, sku_meta = extract_inventory_snapshot(conn, store_id, as_of_hour)
+    hourly_forecasts = forecast_hourly_demand(demand_df, as_of_hour, horizon_hours=horizon_hours)
+    _, sub_map = _build_catalog_and_substitutes(
+        conn, top_k_substitutes=top_k_substitutes, similarity_fn=similarity_fn
+    )
+
+    sku_ids = sorted(sku_meta.keys())
+    n_skus = len(sku_ids)
+    rng_demand = np.random.default_rng(seed)
+    rng_choice = np.random.default_rng(seed + 10_000)
+
+    # Shared matched demand scenarios: shape (n_skus, n_scenarios, horizon_hours)
+    orig_demands = np.zeros((n_skus, n_scenarios, horizon_hours), dtype=np.int64)
+    for idx, sid in enumerate(sku_ids):
+        mu = np.maximum(hourly_forecasts[sid], 0.0)
+        orig_demands[idx] = rng_demand.poisson(lam=mu, size=(n_scenarios, horizon_hours))
+
+    # --- Pass A: Independent (no substitution) on matched scenarios ---
+    ind_unmet = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    ind_shortage_hrs: list[list[float]] = [[] for _ in range(n_skus)]
+
+    for idx, sid in enumerate(sku_ids):
+        meta = sku_meta[sid]
+        init_b = batches_by_sku[sid]
+        sched_r = scheduled_by_sku[sid]
+        for s in range(n_scenarios):
+            sim_b = [{"qty": b["qty"], "expiry_hour": b["expiry_hour"]} for b in init_b]
+            first_hr: float | None = None
+            for h in range(horizon_hours):
+                cur_hr = as_of_hour + h + 1.0
+                prev_hr = as_of_hour + h
+                for rep in sched_r:
+                    if prev_hr < rep["arrival_hour"] <= cur_hr:
+                        sim_b.append({"qty": rep["qty"], "expiry_hour": rep["arrival_hour"] + meta["shelf_life_hours"]})
+                sim_b = [b for b in sim_b if b["expiry_hour"] > cur_hr and b["qty"] > 0]
+                d = float(orig_demands[idx, s, h])
+                sim_b, consumed = _consume_fifo(sim_b, d)
+                shortfall = d - consumed
+                if shortfall > 0:
+                    ind_unmet[idx, s] += shortfall
+                    if first_hr is None:
+                        first_hr = float(h + 1)
+            if first_hr is not None:
+                ind_shortage_hrs[idx].append(first_hr)
+
+    # --- Pass B: Cascade-Aware on matched scenarios ---
+    cas_unmet = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    cas_direct_req = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    cas_sub_fulfilled_req = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    cas_redir_in_req = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    cas_redir_in_phys = np.zeros((n_skus, n_scenarios), dtype=np.float64)
+    cas_shortage_hrs: list[list[float]] = [[] for _ in range(n_skus)]
+    path_totals: dict[tuple[str, str, int], dict[str, float]] = {}
+
+    sku_to_idx = {sid: i for i, sid in enumerate(sku_ids)}
+
+    for s in range(n_scenarios):
+        sim_batches = {
+            sid: [{"qty": b["qty"], "expiry_hour": b["expiry_hour"]} for b in batches_by_sku[sid]]
+            for sid in sku_ids
+        }
+        first_hr_map: dict[str, float] = {}
+
+        for h in range(horizon_hours):
+            cur_hr = as_of_hour + h + 1.0
+            prev_hr = as_of_hour + h
+
+            # 1. Replenishments & expiry across all SKUs
+            for sid in sku_ids:
+                meta = sku_meta[sid]
+                for rep in scheduled_by_sku[sid]:
+                    if prev_hr < rep["arrival_hour"] <= cur_hr:
+                        sim_batches[sid].append(
+                            {"qty": rep["qty"], "expiry_hour": rep["arrival_hour"] + meta["shelf_life_hours"]}
+                        )
+                sim_batches[sid] = [b for b in sim_batches[sid] if b["expiry_hour"] > cur_hr and b["qty"] > 0]
+
+            # 2. Direct fulfillment of each SKU's original demand
+            # Track unmet packets as (origin_idx, current_sku, qty_units, visited_set)
+            frontier: list[tuple[int, str, int, frozenset[str]]] = []
+            for idx, sid in enumerate(sku_ids):
+                d = int(orig_demands[idx, s, h])
+                if d <= 0:
+                    continue
+                sim_batches[sid], consumed = _consume_fifo(sim_batches[sid], float(d))
+                consumed_int = int(round(consumed))
+                cas_direct_req[idx, s] += consumed_int
+                unmet = d - consumed_int
+                if unmet > 0:
+                    if sid not in first_hr_map:
+                        first_hr_map[sid] = float(h + 1)
+                    frontier.append((idx, sid, unmet, frozenset({sid})))
+
+            # 3. Bounded cascade propagation (never redirects already-fulfilled demand)
+            for depth in range(1, max_cascade_depth + 1):
+                if not frontier:
+                    break
+                next_frontier: list[tuple[int, str, int, frozenset[str]]] = []
+                for origin_idx, cur_sid, unmet_qty, visited in frontier:
+                    if depth == 1:
+                        accepted = int(rng_choice.binomial(unmet_qty, substitute_acceptance_prob))
+                        rejected = unmet_qty - accepted
+                        cas_unmet[origin_idx, s] += rejected
+                    else:
+                        accepted = unmet_qty
+                    if accepted <= 0:
+                        continue
+
+                    remaining_acc = accepted
+                    subs = sub_map.get(cur_sid, [])
+                    for sub in subs:
+                        if remaining_acc <= 0:
+                            break
+                        target_sid = sub["product_id"]
+                        if target_sid in visited:
+                            continue
+                        units_per_req = int(sub["units_needed"])
+                        target_idx = sku_to_idx[target_sid]
+                        avail_target = int(sum(b["qty"] for b in sim_batches[target_sid]))
+                        max_req_absorbable = avail_target // units_per_req
+
+                        if max_req_absorbable > 0:
+                            redir_req = min(remaining_acc, max_req_absorbable)
+                            redir_phys = redir_req * units_per_req
+                            sim_batches[target_sid], _ = _consume_fifo(sim_batches[target_sid], float(redir_phys))
+                            cas_sub_fulfilled_req[origin_idx, s] += redir_req
+                            cas_redir_in_req[target_idx, s] += redir_req
+                            cas_redir_in_phys[target_idx, s] += redir_phys
+                            remaining_acc -= redir_req
+
+                            edge_key = (cur_sid, target_sid, depth)
+                            if edge_key not in path_totals:
+                                path_totals[edge_key] = {"req_sum": 0.0, "phys_sum": 0.0}
+                            path_totals[edge_key]["req_sum"] += redir_req
+                            path_totals[edge_key]["phys_sum"] += redir_phys
+
+                    # If remaining_acc > 0 and another depth remains, allow cascade via best unvisited sub
+                    if remaining_acc > 0 and depth < max_cascade_depth:
+                        unvisited_subs = [sub["product_id"] for sub in subs if sub["product_id"] not in visited]
+                        if unvisited_subs:
+                            hop_sid = unvisited_subs[0]
+                            if hop_sid not in first_hr_map:
+                                first_hr_map[hop_sid] = float(h + 1)
+                            next_frontier.append(
+                                (origin_idx, hop_sid, remaining_acc, visited | {hop_sid})
+                            )
+                        else:
+                            cas_unmet[origin_idx, s] += remaining_acc
+                    elif remaining_acc > 0:
+                        cas_unmet[origin_idx, s] += remaining_acc
+
+                frontier = next_frontier
+
+        for sid, hr in first_hr_map.items():
+            cas_shortage_hrs[sku_to_idx[sid]].append(hr)
+
+    # Explicit demand conservation verification across all SKUs and scenarios
+    total_orig_by_sku_scen = orig_demands.sum(axis=2)
+    conserved = bool(
+        np.allclose(total_orig_by_sku_scen, cas_direct_req + cas_sub_fulfilled_req + cas_unmet)
+    )
+
+    sku_risks: list[dict[str, Any]] = []
+    secondary_risk_count = 0
+    primary_risk_count = 0
+
+    for idx, sid in enumerate(sku_ids):
+        meta = sku_meta[sid]
+        avail_now = int(sum(b["qty"] for b in batches_by_sku[sid]))
+        exp_orig = float(np.mean(total_orig_by_sku_scen[idx]))
+
+        ind_prob = float(np.mean(ind_unmet[idx] > 0))
+        ind_exp_unmet = float(np.mean(ind_unmet[idx]))
+
+        # Cascade stockout probability captures both unmet original demand and secondary exhaustion
+        cas_prob = max(float(np.mean(cas_unmet[idx] > 0)), float(len(cas_shortage_hrs[idx]) / n_scenarios))
+
+        cas_exp_unmet = float(np.mean(cas_unmet[idx]))
+        exp_redir_in_req = float(np.mean(cas_redir_in_req[idx]))
+        exp_redir_in_phys = float(np.mean(cas_redir_in_phys[idx]))
+        inc_prob = cas_prob - ind_prob
+
+        if ind_prob >= 0.25:
+            primary_risk_count += 1
+        if inc_prob > 0.02:
+            secondary_risk_count += 1
+
+        if inc_prob > 0.02 and ind_prob < 0.25:
+            driver = "SECONDARY_CASCADE"
+        elif inc_prob > 0.02 and ind_prob >= 0.25:
+            driver = "MIXED"
+        elif ind_prob >= 0.25:
+            driver = "PRIMARY"
+        else:
+            driver = "LOW"
+
+        sku_risks.append(
+            {
+                "store_id": store_id,
+                "sku_id": sid,
+                "name": meta["name"],
+                "available_inventory": avail_now,
+                "expected_original_demand": round(exp_orig, 4),
+                "independent_stockout_probability": round(ind_prob, 4),
+                "cascade_stockout_probability": round(cas_prob, 4),
+                "incremental_stockout_probability": round(inc_prob, 4),
+                "independent_expected_unmet": round(ind_exp_unmet, 4),
+                "cascade_expected_unmet": round(cas_exp_unmet, 4),
+                "expected_redirected_demand_in": round(exp_redir_in_req, 4),
+                "expected_redirected_physical_in": round(exp_redir_in_phys, 4),
+                "risk_driver": driver,
+                "independent_revenue_at_risk": round(ind_exp_unmet * meta["price"], 2),
+                "cascade_revenue_at_risk": round(cas_exp_unmet * meta["price"], 2),
+            }
+        )
+
+    sku_risks.sort(
+        key=lambda r: (
+            -r["cascade_stockout_probability"],
+            -r["incremental_stockout_probability"],
+            -r["expected_redirected_demand_in"],
+            r["sku_id"],
+        )
+    )
+
+    propagation_paths = [
+        {
+            "source_sku_id": src,
+            "target_sku_id": tgt,
+            "cascade_depth": depth,
+            "avg_redirected_requested_units": round(vals["req_sum"] / n_scenarios, 4),
+            "avg_redirected_physical_units": round(vals["phys_sum"] / n_scenarios, 4),
+        }
+        for (src, tgt, depth), vals in sorted(
+            path_totals.items(), key=lambda kv: -kv[1]["req_sum"]
+        )
+    ]
+
+    total_ind_unmet = float(np.sum(np.mean(ind_unmet, axis=1)))
+    total_cas_unmet = float(np.sum(np.mean(cas_unmet, axis=1)))
+    total_orig_exp = float(np.sum(np.mean(total_orig_by_sku_scen, axis=1)))
+    total_sub_fulfilled = float(np.sum(np.mean(cas_sub_fulfilled_req, axis=1)))
+
+    return {
+        "store_id": store_id,
+        "as_of_hour": float(as_of_hour),
+        "horizon_hours": int(horizon_hours),
+        "synthetic_acceptance_prob": substitute_acceptance_prob,
+        "demand_conservation_verified": conserved,
+        "summary": {
+            "total_expected_original_demand": round(total_orig_exp, 2),
+            "independent_expected_unmet": round(total_ind_unmet, 2),
+            "cascade_expected_unmet": round(total_cas_unmet, 2),
+            "expected_substituted_requested_units": round(total_sub_fulfilled, 2),
+            "net_unmet_reduction": round(total_ind_unmet - total_cas_unmet, 2),
+            "primary_risk_skus": primary_risk_count,
+            "secondary_risk_increase_skus": secondary_risk_count,
+            "propagation_edge_count": len(propagation_paths),
+        },
+        "sku_risks": sku_risks,
+        "propagation_paths": propagation_paths,
+    }
+
+
+def evaluate_cascading_risk(
+    db_path: Path = DEFAULT_DB_PATH,
+    store_id: str = "STORE_01",
+    horizon_hours: int = 24,
+    snapshot_hours: tuple[float, ...] = (168.0, 240.0, 312.0, 384.0, 456.0, 528.0, 600.0, 672.0),
+    prob_threshold: float = 0.5,
+    n_scenarios: int = 150,
+    seed: int = 42,
+    artifact_dir: Path = DEFAULT_ARTIFACT_DIR,
+) -> dict[str, Any]:
+    """Compare independent vs cascade-aware prediction over chronological snapshots."""
+    conn = get_connection(db_path)
+    try:
+        y_true_all, y_pred_ind, y_pred_cas = [], [], []
+        dummy_hr = []
+        paired_summaries = []
+        latest_cascade: dict[str, Any] | None = None
+
+        for snap in snapshot_hours:
+            cas_res = predict_cascading_risk(
+                conn,
+                store_id=store_id,
+                as_of_hour=snap,
+                horizon_hours=horizon_hours,
+                n_scenarios=n_scenarios,
+                seed=seed,
+            )
+            if snap == snapshot_hours[-1]:
+                latest_cascade = cas_res
+            paired_summaries.append({"as_of_hour": snap, **cas_res["summary"]})
+
+            ev_rows = conn.execute(
+                """
+                SELECT sku_id
+                FROM inventory_events
+                WHERE store_id = ? AND event_type = 'stockout'
+                  AND sim_time > ? AND sim_time <= ?
+                GROUP BY sku_id
+                """,
+                (store_id, float(snap), float(snap + horizon_hours)),
+            ).fetchall()
+            obs_set = {r["sku_id"] for r in ev_rows}
+
+            for r in cas_res["sku_risks"]:
+                y_true_all.append(1 if r["sku_id"] in obs_set else 0)
+                y_pred_ind.append(1 if r["independent_stockout_probability"] >= prob_threshold else 0)
+                y_pred_cas.append(1 if r["cascade_stockout_probability"] >= prob_threshold else 0)
+                dummy_hr.append(np.nan)
+    finally:
+        conn.close()
+
+    yt = np.asarray(y_true_all)
+    dh = np.asarray(dummy_hr, dtype=np.float64)
+    out = {
+        "store_id": store_id,
+        "horizon_hours": horizon_hours,
+        "snapshot_hours": list(snapshot_hours),
+        "limitation_note": (
+            "Observed DB stockout events do not label whether a stockout was primary or "
+            "substitution-induced; therefore controlled paired scenario summaries are also reported."
+        ),
+        "historical_stockout_classification": {
+            "independent": compute_classification_and_shortage_metrics(yt, np.asarray(y_pred_ind), dh, dh),
+            "cascade_aware": compute_classification_and_shortage_metrics(yt, np.asarray(y_pred_cas), dh, dh),
+        },
+        "paired_scenario_summary_avg": {
+            "avg_independent_expected_unmet": round(
+                float(np.mean([s["independent_expected_unmet"] for s in paired_summaries])), 2
+            ),
+            "avg_cascade_expected_unmet": round(
+                float(np.mean([s["cascade_expected_unmet"] for s in paired_summaries])), 2
+            ),
+            "avg_net_unmet_reduction": round(
+                float(np.mean([s["net_unmet_reduction"] for s in paired_summaries])), 2
+            ),
+            "avg_secondary_risk_increase_skus": round(
+                float(np.mean([s["secondary_risk_increase_skus"] for s in paired_summaries])), 2
+            ),
+        },
+    }
+
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    (artifact_dir / "cascading_risk_evaluation.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    if latest_cascade is not None:
+        pd.DataFrame(latest_cascade["sku_risks"]).to_parquet(
+            artifact_dir / "cascading_sku_risks.parquet", index=False
+        )
+    return out
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="StockRescue AI — Stage 06 Stockout Risk Prediction")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -421,6 +881,20 @@ def build_cli_parser() -> argparse.ArgumentParser:
     ev.add_argument("--store-id", default="STORE_01")
     ev.add_argument("--horizons", type=int, nargs="+", default=[6, 12, 24])
     ev.add_argument("--seed", type=int, default=42)
+
+    cas = sub.add_parser("cascade", help="Predict cascading stockout risk at a simulation hour.")
+    cas.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    cas.add_argument("--store-id", default="STORE_01")
+    cas.add_argument("--as-of-hour", type=float, default=672.0)
+    cas.add_argument("--horizon", type=int, default=24)
+    cas.add_argument("--n-scenarios", type=int, default=200)
+    cas.add_argument("--seed", type=int, default=42)
+
+    evc = sub.add_parser("evaluate-cascade", help="Compare independent vs cascade-aware risk over snapshots.")
+    evc.add_argument("--db-path", type=Path, default=DEFAULT_DB_PATH)
+    evc.add_argument("--store-id", default="STORE_01")
+    evc.add_argument("--horizon", type=int, default=24)
+    evc.add_argument("--seed", type=int, default=42)
     return parser
 
 
@@ -446,6 +920,34 @@ def main(argv: list[str] | None = None) -> int:
             db_path=args.db_path,
             store_id=args.store_id,
             horizons=tuple(args.horizons),
+            seed=args.seed,
+        )
+        print(json.dumps(res, indent=2))
+    elif args.command == "cascade":
+        conn = get_connection(args.db_path)
+        try:
+            res = predict_cascading_risk(
+                conn,
+                store_id=args.store_id,
+                as_of_hour=args.as_of_hour,
+                horizon_hours=args.horizon,
+                n_scenarios=args.n_scenarios,
+                seed=args.seed,
+            )
+            out_preview = {
+                "summary": res["summary"],
+                "demand_conservation_verified": res["demand_conservation_verified"],
+                "top_sku_risks": res["sku_risks"][:5],
+                "top_propagation_paths": res["propagation_paths"][:5],
+            }
+            print(json.dumps(out_preview, indent=2))
+        finally:
+            conn.close()
+    elif args.command == "evaluate-cascade":
+        res = evaluate_cascading_risk(
+            db_path=args.db_path,
+            store_id=args.store_id,
+            horizon_hours=args.horizon,
             seed=args.seed,
         )
         print(json.dumps(res, indent=2))

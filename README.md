@@ -113,3 +113,12 @@ Predict SKU stockout risk or evaluate chronological snapshots on the simulation 
 python -m src.risk predict --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
 python -m src.risk evaluate --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizons 6 12 24
 ```
+
+## Stage 07: Cascading Stockout Prediction
+
+Predict cascading stockout risks and compare independent vs cascade-aware risk over chronological snapshots:
+
+```powershell
+python -m src.risk cascade --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
+python -m src.risk evaluate-cascade --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
+```
