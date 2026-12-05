@@ -95,3 +95,12 @@ Run the bounded 2,000-query ESCI benchmark (`TF-IDF` vs `all-MiniLM-L6-v2`):
 ```powershell
 python -m src.recommendation benchmark --n-test-queries 2000 --batch-size 64 --k 5
 ```
+
+## Stage 05: Virtual Dark Store Simulation
+
+Run a 2-day smoke test or a 30-day dark store simulation:
+
+```powershell
+python -m src.simulator smoke
+python -m src.simulator run --stores 1 --days 30 --seed 42
+```
