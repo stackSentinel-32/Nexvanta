@@ -87,3 +87,11 @@ python -m src.basket mine --n-orders 100000
 python -m src.basket evaluate --n-eval-orders 10000 --k 10
 python -m src.basket lookup --product-id 24852 --top-k 5
 ```
+
+## Stage 04: Substitute Recommendation (ESCI)
+
+Run the bounded 2,000-query ESCI benchmark (`TF-IDF` vs `all-MiniLM-L6-v2`):
+
+```powershell
+python -m src.recommendation benchmark --n-test-queries 2000 --batch-size 64 --k 5
+```
