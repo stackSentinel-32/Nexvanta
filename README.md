@@ -77,3 +77,13 @@ Run 7-day recursive inference with the saved model:
 ```powershell
 python -m src.forecasting predict --n-series 100 --horizon 7
 ```
+
+## Stage 03: Basket Intelligence (Instacart)
+
+Mine co-purchase associations from 100,000 complete prior orders, evaluate on held-out train orders, and inspect product associations:
+
+```powershell
+python -m src.basket mine --n-orders 100000
+python -m src.basket evaluate --n-eval-orders 10000 --k 10
+python -m src.basket lookup --product-id 24852 --top-k 5
+```
