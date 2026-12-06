@@ -1,7 +1,8 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Activity,
+  Bot,
   Boxes,
   ChartNoAxesCombined,
   FlaskConical,
@@ -13,7 +14,14 @@ import {
   Warehouse,
 } from "lucide-react";
 import { api, useData, type Health } from "./api";
-import { Overview, Inventory, Risks, Planner, Results } from "./Operations";
+import {
+  Overview,
+  Inventory,
+  Risks,
+  Planner,
+  Results,
+  ManagerAssistant,
+} from "./Operations";
 import { Shopping } from "./Shopping";
 import "./style.css";
 
@@ -28,6 +36,11 @@ const pages = [
     "Joint allocation and replenishment preview",
   ],
   ["Experimental Results", ChartNoAxesCombined, "Matched policy comparisons"],
+  [
+    "Manager Assistant",
+    Bot,
+    "Grounded read-only insights and BARC V1/V2 trade-offs",
+  ],
 ] as const;
 function App() {
   const [page, setPage] = useState(0),
@@ -60,6 +73,7 @@ function App() {
     <Risks revision={revision} />,
     <Planner key={revision} />,
     <Results revision={revision} />,
+    <ManagerAssistant revision={revision} />,
   ];
   return (
     <div className="shell">

@@ -380,6 +380,36 @@ fieldset {
 li {
   margin: 6px 0;
 }
+.assistant-form {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.assistant-form input {
+  flex: 1;
+}
+.chips,
+.tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 8px 0;
+}
+.chips button {
+  font-size: 12px;
+  padding: 4px 10px;
+  background: #f6f8f3;
+}
+.assistant-box {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid #e3e8df;
+  display: grid;
+  gap: 8px;
+}
+.prewrap {
+  white-space: pre-wrap;
+}
 @media (max-width: 940px) {
   .shell {
     grid-template-columns: 190px minmax(0, 1fr);

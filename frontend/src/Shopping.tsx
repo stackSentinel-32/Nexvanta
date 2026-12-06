@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import {
   Apple,
   Beef,
@@ -10,6 +10,7 @@ import {
   Search,
   ShoppingBasket,
   Snowflake,
+  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api, money, useData, type Product } from "./api";
@@ -23,6 +24,49 @@ type Offer = {
 };
 type Line = { sku: string; quantity: number; offer?: Offer };
 type Cart = { id: string; lines: Line[] };
+type CustomerAssistantReply = {
+  status: string;
+  mode: string;
+  model: string | null;
+  fallback_reason: string | null;
+  read_only: boolean;
+  requires_explicit_approval: boolean;
+  approval_note: string;
+  action_blocked: boolean;
+  message: string;
+  action_notice: string | null;
+  intent: {
+    product_type: string | null;
+    requested_sku: string | null;
+    quantity: number;
+    max_budget: number | null;
+    dietary_tags: string[];
+    allow_substitutes: boolean;
+    allow_multipack: boolean;
+    preferred_brand: string | null;
+  };
+  primary_matches: {
+    product_id: string;
+    name: string;
+    unit_price: number;
+    requested_units: number;
+    total_price: number;
+    available: number;
+    in_stock_for_request: boolean;
+    dietary_tags: string[];
+  }[];
+  substitutes: {
+    anchor_sku: string;
+    anchor_name: string;
+    product_id: string;
+    name: string;
+    units_needed: number;
+    total_price: number;
+    available: number;
+    explanation: string;
+    reason: string;
+  }[];
+};
 const empty = (): Cart => ({ id: crypto.randomUUID(), lines: [] });
 function Alternatives({
   line,
@@ -64,7 +108,11 @@ export function Shopping({
   const [search, filter] = useState(""),
     [expanded, expand] = useState(""),
     [message, notify] = useState(""),
-    [busy, wait] = useState(false);
+    [busy, wait] = useState(false),
+    [prompt, setPrompt] = useState(""),
+    [asking, setAsking] = useState(false),
+    [reply, setReply] = useState<CustomerAssistantReply>(),
+    [askError, setAskError] = useState("");
   const [cart, setCart] = useState<Cart>(() => {
     try {
       return (
@@ -117,8 +165,164 @@ export function Shopping({
       wait(false);
     }
   }
+  async function askCustomerAssistant(text: string) {
+    if (!text.trim()) return;
+    setAsking(true);
+    setAskError("");
+    try {
+      const res = await api<CustomerAssistantReply>("assistant/customer", {
+        query: text.trim(),
+      });
+      setReply(res);
+    } catch (e) {
+      setAskError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAsking(false);
+    }
+  }
+  function addFromAssistant(sku: string, qty: number, offer?: Offer) {
+    const existing = cart.lines.find((l) => l.sku === sku);
+    const clamped = Math.min(50, Math.max(1, qty));
+    save(
+      existing
+        ? cart.lines.map((l) =>
+            l.sku === sku ? { sku, quantity: clamped, offer } : l,
+          )
+        : [...cart.lines, { sku, quantity: clamped, offer }],
+    );
+  }
   return (
-    <div className="shop">
+    <>
+      <Panel
+        title="Shopping assistant"
+        aside={
+          <span className="pill">
+            <Sparkles size={13} /> Read-only intent &amp; substitutes
+          </span>
+        }
+      >
+        <form
+          className="assistant-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            askCustomerAssistant(prompt);
+          }}
+        >
+          <input
+            aria-label="Describe what you want to shop for"
+            placeholder="e.g., 2 packs of vegan bread under $8, or organic yogurt, no substitutes"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            disabled={asking}
+          />
+          <button className="primary" disabled={asking || !prompt.trim()}>
+            {asking ? "Checking…" : "Find options"}
+          </button>
+        </form>
+        <div className="chips">
+          {[
+            "2 packs of vegan bread under $8",
+            "1 organic yogurt",
+            "vegan eggs under $6",
+          ].map((ex) => (
+            <button
+              type="button"
+              key={ex}
+              disabled={asking}
+              onClick={() => {
+                setPrompt(ex);
+                askCustomerAssistant(ex);
+              }}
+            >
+              {ex}
+            </button>
+          ))}
+        </div>
+        {askError && <p className="notice">{askError}</p>}
+        {reply && (
+          <div className="assistant-box">
+            <div className="tags">
+              <span className="pill">
+                {reply.mode === "gemini"
+                  ? "Gemini · " + (reply.model || "configured")
+                  : "Deterministic fallback"}
+              </span>
+              {reply.intent.product_type && (
+                <span className="pill">type: {reply.intent.product_type}</span>
+              )}
+              <span className="pill">qty: {reply.intent.quantity}</span>
+              {reply.intent.max_budget !== null && (
+                <span className="pill">
+                  budget: ${money(reply.intent.max_budget)}
+                </span>
+              )}
+              {reply.intent.dietary_tags.map((t) => (
+                <span className="pill" key={t}>
+                  {t}
+                </span>
+              ))}
+              {!reply.intent.allow_substitutes && (
+                <span className="pill">no substitutes</span>
+              )}
+            </div>
+            <p>{reply.message}</p>
+            {reply.action_notice && (
+              <p className="notice">{reply.action_notice}</p>
+            )}
+            {reply.primary_matches.length > 0 && (
+              <div className="alternatives">
+                {reply.primary_matches.map((m) => (
+                  <div key={m.product_id}>
+                    <small>
+                      <b>{m.name}</b> ({m.product_id}) · {m.available} available · $
+                      {money(m.unit_price)}/pack · total ${money(m.total_price)}
+                    </small>
+                    <button
+                      disabled={!m.in_stock_for_request || busy}
+                      onClick={() =>
+                        addFromAssistant(m.product_id, m.requested_units)
+                      }
+                    >
+                      {m.in_stock_for_request
+                        ? "Add to basket"
+                        : "Insufficient stock"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            {reply.substitutes.length > 0 && (
+              <div className="alternatives">
+                {reply.substitutes.map((s) => (
+                  <div key={s.product_id}>
+                    <small>
+                      Substitute for {s.anchor_name}: <b>{s.name}</b> (
+                      {s.product_id}) · {s.units_needed} pack(s) · $
+                      {money(s.total_price)} ({s.available} avail)
+                    </small>
+                    <small>{s.reason}</small>
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        addFromAssistant(s.anchor_sku, reply.intent.quantity, {
+                          product_id: s.product_id,
+                          name: s.name,
+                          units_needed: s.units_needed,
+                          total_price: s.total_price,
+                        })
+                      }
+                    >
+                      Add substitute to basket
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+            <small>{reply.approval_note}</small>
+          </div>
+        )}
+      </Panel>
+      <div className="shop">
       <Panel
         title="Product catalog"
         aside={<small>{matching.length} SKUs</small>}
@@ -308,6 +512,7 @@ export function Shopping({
           </p>
         )}
       </Panel>
-    </div>
+      </div>
+    </>
   );
 }

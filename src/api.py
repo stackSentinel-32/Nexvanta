@@ -1,4 +1,4 @@
-﻿"""Local synthetic operations console. All mutations target the demo copy."""
+"""Local synthetic operations console. All mutations target the demo copy."""
 import json
 import os
 import sqlite3
@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 
-from src import basket, database as db, optimization, risk
+from src import assistant, basket, database as db, optimization, risk
 from src.recommendation import recommend_substitutes
 from src.simulator import build_catalog_similarity_fn
 
@@ -50,6 +50,10 @@ class Planning(Input):
 
 class Advance(Input):
     hours: Annotated[int, Field(strict=True, ge=1, le=24)]
+
+
+class AssistantQuery(Input):
+    query: str = Field(min_length=1, max_length=500)
 
 
 def create_app(directory: Path | None = None):
@@ -282,6 +286,39 @@ def create_app(directory: Path | None = None):
             return json.loads((ROOT / "artifacts/evaluation/quick/summary.json").read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
             raise HTTPException(503, "Stage 09 quick results unavailable") from exc
+
+    @app.get("/api/assistant/status")
+    def assistant_status():
+        return assistant.genai_status()
+
+    @app.post("/api/assistant/customer")
+    def assistant_customer(body: AssistantQuery):
+        with session(False) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            return assistant.resolve_customer_request(
+                conn,
+                STORE,
+                body.query,
+                app.state.catalog,
+                app.state.similarity,
+            )
+
+    @app.post("/api/assistant/manager")
+    def assistant_manager(body: AssistantQuery):
+        with session(False) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            now = clock(conn)
+            return assistant.answer_manager_query(
+                conn,
+                STORE,
+                now,
+                body.query,
+                app.state.catalog,
+                app.state.subs,
+                scores,
+                ROOT,
+            )
+
     return app
 
 

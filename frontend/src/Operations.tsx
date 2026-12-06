@@ -1,4 +1,4 @@
-﻿import { useState } from "react";
+import { useState } from "react";
 import {
   Area,
   AreaChart,
@@ -478,6 +478,223 @@ export function Results({ revision }: Props) {
           Cross-order stockout attribution remains unresolved.
         </p>
       </Panel>
+    </>
+  );
+}
+
+type AssistantStatus = {
+  enabled: boolean;
+  configured: boolean;
+  model: string;
+  model_available: boolean;
+  reason: string | null;
+};
+type ManagerReply = {
+  mode: string;
+  model: string | null;
+  fallback_reason: string | null;
+  read_only: boolean;
+  action_blocked: boolean;
+  tools_used: string[];
+  answer: string;
+  verified_facts: {
+    store_id: string;
+    simulation_hour: number;
+    inventory_and_forecasts?: {
+      total_available_units: number;
+      zero_stock_sku_count: number;
+      at_or_below_reorder_count: number;
+      total_forecast_24h_units: number;
+      top_low_stock_skus: {
+        sku: string;
+        name: string;
+        available: number;
+        reorder_point: number;
+        forecast_24h_units: number;
+      }[];
+    };
+    barc_preview?: {
+      recommended_optimizer: string;
+      managed_skus: string[];
+      barc_v1: {
+        solver_status: string;
+        objective: number;
+        procurement_spend: number;
+      };
+      greedy_baseline_objective: number;
+    };
+    experimental_tradeoffs?: {
+      recommended_joint_optimizer: string;
+      experimental_optimizer: string;
+      stage14_60sku_comprehensive?: {
+        runs: number;
+        overall_means: Record<
+          string,
+          {
+            profit: number;
+            fulfilment_pct: number;
+            basket_completion_pct: number;
+            wastage_cost: number;
+          }
+        >;
+      };
+    };
+  };
+};
+export function ManagerAssistant({ revision }: Props) {
+  const status = useData<AssistantStatus>("assistant/status", revision);
+  const [question, setQuestion] = useState(""),
+    [busy, setBusy] = useState(false),
+    [error, setError] = useState(""),
+    [reply, setReply] = useState<ManagerReply>();
+
+  const presets = [
+    "Summarize current inventory, low-stock SKUs, and 24h demand forecasts",
+    "Explain current cascading stockout risks and redirected demand",
+    "Explain current BARC V1 preview replenishments and allocations",
+    "Compare BARC V1 (recommended) and experimental BARC V2 trade-offs in Stage 14",
+  ];
+
+  async function ask(q: string) {
+    if (!q.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await api<ManagerReply>("assistant/manager", {
+        query: q.trim(),
+      });
+      setReply(res);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const s14 =
+    reply?.verified_facts.experimental_tradeoffs?.stage14_60sku_comprehensive;
+  const lowStock =
+    reply?.verified_facts.inventory_and_forecasts?.top_low_stock_skus;
+
+  return (
+    <>
+      <Panel
+        title="Manager operations assistant"
+        aside={
+          <span className="pill">
+            {status.data?.enabled && status.data?.model_available
+              ? "Gemini ready · " + status.data.model
+              : "Deterministic grounded mode (" +
+                (status.data?.reason || "GenAI disabled") +
+                ")"}
+          </span>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            ask(question);
+          }}
+        >
+          <fieldset disabled={busy}>
+            <div className="assistant-form">
+              <input
+                aria-label="Ask an operational or evaluation question"
+                placeholder="Ask about inventory, forecasts, cascading risks, BARC V1 decisions, or Stage 14 V1/V2 trade-offs…"
+                value={question}
+                onChange={(e) => setQuestion(e.target.value)}
+              />
+              <button className="primary" disabled={busy || !question.trim()}>
+                {busy ? "Analyzing…" : "Ask assistant"}
+              </button>
+            </div>
+          </fieldset>
+        </form>
+        <div className="chips">
+          {presets.map((p) => (
+            <button
+              type="button"
+              key={p}
+              disabled={busy}
+              onClick={() => {
+                setQuestion(p);
+                ask(p);
+              }}
+            >
+              {p}
+            </button>
+          ))}
+        </div>
+      </Panel>
+      {error && <State error={error} />}
+      {reply && (
+        <>
+          <Panel
+            title="Grounded explanation"
+            aside={
+              <div className="tags">
+                <span className="pill">
+                  {reply.mode === "gemini"
+                    ? "Gemini · " + (reply.model || "configured")
+                    : "Deterministic fallback"}
+                </span>
+                <span className="pill">Read-only · No state modified</span>
+              </div>
+            }
+          >
+            <p className="prewrap">{reply.answer}</p>
+          </Panel>
+          {lowStock && lowStock.length > 0 && (
+            <Panel title="Verified low-stock & forecast evidence">
+              <Table
+                heads={[
+                  "SKU",
+                  "Product",
+                  "Available",
+                  "Reorder point",
+                  "24h forecast",
+                ]}
+                rows={lowStock.map((r) => [
+                  r.sku,
+                  r.name,
+                  r.available,
+                  r.reorder_point,
+                  r.forecast_24h_units.toFixed(2),
+                ])}
+              />
+            </Panel>
+          )}
+          {s14 && (
+            <Panel
+              title="Verified Stage 14 multi-scenario comparison (72 runs · 60 SKUs)"
+              aside={<small>BARC V1 recommended · BARC V2 experimental</small>}
+            >
+              <Table
+                heads={[
+                  "Policy",
+                  "Role",
+                  "Mean profit",
+                  "Unit fulfilment",
+                  "Basket completion",
+                  "Mean wastage cost",
+                ]}
+                rows={Object.entries(s14.overall_means).map(([pol, m]) => [
+                  pol,
+                  pol === "barc"
+                    ? "Recommended joint optimizer"
+                    : pol === "barc-v2"
+                      ? "Experimental"
+                      : "Baseline",
+                  "$" + money(m.profit),
+                  m.fulfilment_pct.toFixed(2) + "%",
+                  m.basket_completion_pct.toFixed(2) + "%",
+                  "$" + money(m.wastage_cost),
+                ])}
+              />
+            </Panel>
+          )}
+        </>
+      )}
     </>
   );
 }
