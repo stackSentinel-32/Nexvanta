@@ -204,3 +204,14 @@ Run `python -m src.evaluation service-dev` for the bounded seed-41 comparison (6
 Select V1 with `--policy barc` or V2 with `--policy barc-v2` on the simulator's `run` command. V2 adds 3.00 per expected completed representative basket to expected net contribution, charges 2.00 per expected requested unit below an 85% target, and charges 0.40 per expected redirected physical pack weighted by its supply SKU's cascade stockout probability. Net contribution already includes the 0.25 unmet-unit service cost. V2 replaces the V1 item-level basket bonus. Each complete basket consumes offers for every required line. With k substitute lines and independent acceptance decisions, its completion probability is acceptance raised to k. The service constraint uses conservative thousandths of a unit and allows penalized slack.
 
 Use `--completion-value`, `--unmet-penalty`, `--service-target`, `--slack-cost`, and `--cascade-cost` to change those synthetic assumptions. V2 retains the greedy fallback and caps CP-SAT at three seconds per review. Only first-period quotas are available to arriving customers. The simulator checks actual availability, dietary constraints, customer budgets and acceptance at order time.
+
+## Stage 14: Comprehensive evaluation
+
+Run a bounded smoke check or the full 72-run multi-scenario comparison (plus development seed-41 V2 ablations and sensitivity runs):
+
+```powershell
+.\.venv\Scripts\python.exe -m src.evaluation comprehensive-smoke
+.\.venv\Scripts\python.exe -m src.evaluation comprehensive
+```
+
+`comprehensive` freezes 60 SKUs, 1 warm-up day, 7 scored days, seeds `42 43 44`, and a 3.0s solver limit across all four scenarios (`normal`, `demand-surge`, `supplier-disruption`, `perishable-inventory`) and six policies (`none`, `similarity`, `inventory`, `greedy`, `barc`, `barc-v2`). Bounded V2 ablations and sensitivity runs execute separately on development seed `41` (`1+2` days). Outputs are written under `artifacts/evaluation/comprehensive/` (`checkpoint.jsonl`, `runs.csv`, `scenario_summary.csv`, `paired_differences.csv`, `paired_summary.csv`, `ablation_seed41.csv`, `comparison.png`, `summary.json`) without modifying earlier stage artifacts. Re-running the command resumes from `checkpoint.jsonl` and skips completed matching runs; pass `--overwrite` to restart from scratch. Cascade stockout metrics reflect conditional batch-accounting indicators and matched counterfactual differences rather than proven single-order causality.

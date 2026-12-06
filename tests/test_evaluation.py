@@ -1,4 +1,4 @@
-﻿"""Matched synthetic comparisons and independently checked realized accounting."""
+"""Matched synthetic comparisons and independently checked realized accounting."""
 import sqlite3
 
 import pandas as pd
@@ -97,3 +97,100 @@ def test_service_development_run_conserves_and_reports_forecast_separately():
     assert row["mean_service_slack"] >= 0
     assert 0 <= row["forecast_completed_baskets"] <= row["representative_baskets"]
     assert 0 <= row["basket_completion_rate"] <= 1
+
+
+def test_comprehensive_summarization_and_seed_isolation():
+    rows = []
+    for scen, mult in [("normal", 1.0), ("demand-surge", 2.0)]:
+        for seed in (42, 43):
+            for idx, pol in enumerate(evaluation.STAGE14_POLICIES):
+                rows.append({
+                    "scenario": scen,
+                    "seed": seed,
+                    "policy": pol,
+                    "profit": (10.0 + idx * 2.0) * mult + seed,
+                    "basket_completion_rate": 0.80 + 0.01 * idx,
+                    "fulfilment": 0.85 + 0.01 * idx,
+                    "demand_digest": f"{scen}-{seed}",
+                    "runtime_seconds": 0.1,
+                })
+    frame = pd.DataFrame(rows)
+    scen_stats, over_stats, paired_df, paired_scen, paired_over = evaluation.summarize_comprehensive(frame)
+    assert scen_stats.loc[("normal", "barc-v2"), ("profit", "mean")] > scen_stats.loc[("normal", "none"), ("profit", "mean")]
+    assert "barc-v2 minus barc" in set(paired_df["comparison"])
+    assert "barc-v2 minus greedy" in set(paired_df["comparison"])
+    assert paired_scen.loc[("demand-surge", "barc-v2 minus barc"), ("profit", "mean")] == pytest.approx(4.0)
+    assert paired_over.loc["barc-v2 minus greedy", ("profit", "mean")] == pytest.approx(6.0)
+
+    bad = frame.copy()
+    bad.loc[0, "demand_digest"] = "tampered"
+    with pytest.raises(ValueError, match="Exogenous demand"):
+        evaluation.summarize_comprehensive(bad)
+
+
+def test_resumable_comprehensive_runner_and_frozen_cli(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="isolated"):
+        evaluation.run_comprehensive_evaluation(tmp_path / "bad", seeds=(41, 42))
+
+    for bad_args in (
+        ["comprehensive", "--seeds", "41"],
+        ["comprehensive", "--days", "2"],
+        ["comprehensive", "--skus", "20"],
+        ["comprehensive", "--solver-limit", "1"],
+    ):
+        with pytest.raises(SystemExit):
+            evaluation.main(bad_args)
+
+    out_dir = tmp_path / "stage14_test"
+    first = evaluation.run_comprehensive_evaluation(
+        out_dir,
+        scenarios=("normal",),
+        policies=evaluation.STAGE14_POLICIES,
+        seeds=(42,),
+        skus=60,
+        warmup=1,
+        days=1,
+        solver_limit=0.2,
+        run_ablations=True,
+        ablation_seed=41,
+        ablation_days=1,
+        ablation_labels=("greedy", "barc", "barc-v2", "v2_no_service_floor"),
+        verbose=False,
+    )
+    checks = first["integrity_checks"]
+    assert checks["completed_main_runs"] == 6
+    assert checks["completed_ablation_runs"] == 4
+    assert checks["newly_executed_runs"] == 10
+    assert checks["skipped_from_checkpoint"] == 0
+    assert checks["all_demand_conserved"] and checks["all_budget_compliant"]
+    assert "conditional batch-accounting" in first["attribution_methodology_note"]
+    for fname in ("runs.csv", "scenario_summary.csv", "paired_differences.csv",
+                  "paired_summary.csv", "ablation_seed41.csv", "comparison.png", "summary.json"):
+        assert (out_dir / fname).exists(), fname
+
+    # Manifest mismatch guard without overwrite
+    with pytest.raises(ValueError, match="Existing checkpoint"):
+        evaluation.run_comprehensive_evaluation(
+            out_dir, scenarios=("normal",), seeds=(42,), days=2, solver_limit=0.2, verbose=False
+        )
+
+    # Resuming identical configuration must skip all 10 cached runs without invoking run_simulation
+    monkeypatch.setattr(evaluation, "run_simulation", lambda **kwargs: pytest.fail("Should skip cached runs"))
+    resumed = evaluation.run_comprehensive_evaluation(
+        out_dir,
+        scenarios=("normal",),
+        policies=evaluation.STAGE14_POLICIES,
+        seeds=(42,),
+        skus=60,
+        warmup=1,
+        days=1,
+        solver_limit=0.2,
+        run_ablations=True,
+        ablation_seed=41,
+        ablation_days=1,
+        ablation_labels=("greedy", "barc", "barc-v2", "v2_no_service_floor"),
+        verbose=False,
+    )
+    assert resumed["integrity_checks"]["skipped_from_checkpoint"] == 10
+    assert resumed["integrity_checks"]["newly_executed_runs"] == 0
+
