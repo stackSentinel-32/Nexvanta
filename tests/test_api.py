@@ -94,3 +94,30 @@ def test_missing_seed_keeps_reset_available(tmp_path, monkeypatch):
         assert client.get("/api/health").status_code == 503
         assert client.post("/api/demo/reset").status_code == 503
     assert not (tmp_path / "console.sqlite").exists()
+
+
+def test_public_demo_restrictions_and_rate_limits(tmp_path):
+    with TestClient(create_app(tmp_path, public_demo=True)) as client:
+        health = client.get("/api/health")
+        assert health.status_code == 200
+        assert health.json()["public_demo"] is True
+        assert client.post("/api/demo/reset").status_code == 403
+        assert client.post("/api/demo/advance", json={"hours": 12}).status_code == 403
+        for _ in range(12):
+            assert client.post("/api/optimization", json={"budget": 10, "time_limit": 3}).status_code == 200
+        assert client.post("/api/optimization", json={"budget": 10, "time_limit": 1}).status_code == 429
+
+
+def test_spa_serving_does_not_intercept_api(tmp_path, monkeypatch):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("<html><body>StockRescue SPA</body></html>", encoding="utf-8")
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    monkeypatch.setenv("STOCKRESCUE_FRONTEND_DIR", str(dist))
+    with TestClient(create_app(tmp_path / "db")) as client:
+        assert "StockRescue SPA" in client.get("/").text
+        assert "StockRescue SPA" in client.get("/risk-intelligence").text
+        assert client.get("/assets/app.js").status_code == 200
+        api_404 = client.get("/api/nonexistent")
+        assert api_404.status_code == 404
+        assert "StockRescue SPA" not in api_404.text

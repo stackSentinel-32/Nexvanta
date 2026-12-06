@@ -2,15 +2,19 @@
 import json
 import os
 import sqlite3
+from collections import deque
 from contextlib import asynccontextmanager, closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from tempfile import TemporaryDirectory
+import time
 from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from src import assistant, basket, database as db, optimization, risk
@@ -57,10 +61,38 @@ class AssistantQuery(Input):
     query: str = Field(min_length=1, max_length=500)
 
 
-def create_app(directory: Path | None = None):
+class _RateLimiter:
+    """Thread-safe sliding-window rate limiter for public demo endpoints."""
+
+    def __init__(self, max_calls: int, window_seconds: float = 60.0) -> None:
+        self.max_calls = max_calls
+        self.window_seconds = window_seconds
+        self._hits: deque[float] = deque()
+        self._lock = Lock()
+
+    def allow(self) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            while self._hits and now - self._hits[0] >= self.window_seconds:
+                self._hits.popleft()
+            if len(self._hits) >= self.max_calls:
+                return False
+            self._hits.append(now)
+            return True
+
+
+def create_app(directory: Path | None = None, public_demo: bool | None = None):
     path = (directory or Path(os.getenv("STOCKRESCUE_DEMO_DIR", ROOT / "artifacts/demo"))) / "console.sqlite"
+    is_public = (
+        public_demo
+        if public_demo is not None
+        else os.getenv("STOCKRESCUE_PUBLIC_DEMO", "").strip().lower() in ("1", "true", "yes")
+    )
     risk_cache = {}
     demo_lock = Lock()
+    solver_sem = BoundedSemaphore(1)
+    order_limiter = _RateLimiter(max_calls=12, window_seconds=60.0)
+    opt_limiter = _RateLimiter(max_calls=12, window_seconds=60.0)
 
     def initialize():
         if not SOURCE.is_file():
@@ -139,16 +171,26 @@ def create_app(directory: Path | None = None):
     def health():
         with session() as conn:
             now = clock(conn)
-        return dict(status="online", environment="Synthetic", store=STORE, simulation_hour=now)
+        return dict(
+            status="online",
+            environment="Synthetic",
+            store=STORE,
+            simulation_hour=now,
+            public_demo=is_public,
+        )
 
     @app.post("/api/demo/reset")
     def reset():
+        if is_public:
+            raise HTTPException(403, "Demo reset is disabled in public demo mode.")
         with demo_lock:
             initialize()
         return dict(simulation_hour=HOUR)
 
     @app.post("/api/demo/advance")
     def advance(body: Advance):
+        if is_public:
+            raise HTTPException(403, "Demo time advance is disabled in public demo mode.")
         with session(True) as conn:
             now = clock(conn)
             target = now + body.hours
@@ -208,6 +250,8 @@ def create_app(directory: Path | None = None):
 
     @app.post("/api/orders", status_code=201)
     def checkout(body: Checkout):
+        if is_public and not order_limiter.allow():
+            raise HTTPException(429, "Order rate limit exceeded in public demo mode. Please retry shortly.")
         oid = str(body.request_id)
         if len({line.sku for line in body.lines}) != len(body.lines):
             raise HTTPException(422, "Combine duplicate SKUs in one line")
@@ -276,28 +320,36 @@ def create_app(directory: Path | None = None):
 
     @app.post("/api/optimization")
     def preview(body: Planning):
-        with session() as conn:
-            problem = optimization.build_problem(
-                conn,
-                STORE,
-                clock(conn),
-                scores(conn, body.acceptance)["sku_risks"],
-                app.state.subs,
-                budget=body.budget,
-                lead_hours=body.lead_hours,
-                acceptance=body.acceptance,
-                basket_context=(body.policy == "v2"),
-            )
-        return dict(
-            preview=True,
-            policy=body.policy,
-            **optimization.optimize(
-                problem,
+        if is_public and not opt_limiter.allow():
+            raise HTTPException(429, "Optimization rate limit exceeded in public demo mode. Please retry shortly.")
+        if not solver_sem.acquire(timeout=0.1):
+            raise HTTPException(429, "Solver is busy handling another request. Please retry shortly.")
+        try:
+            effective_limit = min(body.time_limit, 1.0) if is_public else body.time_limit
+            with session() as conn:
+                problem = optimization.build_problem(
+                    conn,
+                    STORE,
+                    clock(conn),
+                    scores(conn, body.acceptance)["sku_risks"],
+                    app.state.subs,
+                    budget=body.budget,
+                    lead_hours=body.lead_hours,
+                    acceptance=body.acceptance,
+                    basket_context=(body.policy == "v2"),
+                )
+            return dict(
+                preview=True,
                 policy=body.policy,
-                time_limit=body.time_limit,
-                service=optimization.ServicePolicy() if body.policy == "v2" else None,
-            ),
-        )
+                **optimization.optimize(
+                    problem,
+                    policy=body.policy,
+                    time_limit=effective_limit,
+                    service=optimization.ServicePolicy() if body.policy == "v2" else None,
+                ),
+            )
+        finally:
+            solver_sem.release()
 
     @app.get("/api/evaluation")
     def evaluation():
@@ -344,6 +396,21 @@ def create_app(directory: Path | None = None):
                 scores,
                 ROOT,
             )
+
+    dist_dir = Path(os.getenv("STOCKRESCUE_FRONTEND_DIR", ROOT / "frontend/dist")).resolve()
+    if dist_dir.is_dir():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def spa(full_path: str):
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(404, "API route not found")
+            candidate = (dist_dir / full_path).resolve()
+            if full_path and candidate.is_file() and candidate.is_relative_to(dist_dir):
+                return FileResponse(candidate)
+            return FileResponse(dist_dir / "index.html")
 
     return app
 

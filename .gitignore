@@ -11,10 +11,19 @@ __pycache__/
 
 dataset/raw/
 dataset/processed/
-dataset/synthetic/
+dataset/synthetic/*
+!dataset/synthetic/dark_store_1s_2d_seed42.sqlite
 
 models/
-artifacts/
+artifacts/*
+!artifacts/evaluation/
+artifacts/evaluation/*
+!artifacts/evaluation/quick/
+artifacts/evaluation/quick/*
+!artifacts/evaluation/quick/summary.json
+!artifacts/evaluation/comprehensive/
+artifacts/evaluation/comprehensive/*
+!artifacts/evaluation/comprehensive/summary.json
 *.pkl
 *.joblib
 *.pt
