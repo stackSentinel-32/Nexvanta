@@ -9,6 +9,8 @@ storage limits, and FIFO expiry handling.
 
 from __future__ import annotations
 
+from dataclasses import replace
+import hashlib
 import argparse
 import json
 import random
@@ -181,9 +183,22 @@ def run_simulation(
     behavior_config: dict[str, float] | None = None,
     db_path: Path | str | None = None,
     metrics_path: Path | None = None,
+    policy: str = "baseline",
+    barc_budget: float = 60.0,
+    solver_time_limit: float = 2.0,
+    matched: bool = False,
+    warmup_days: int = 0,
+    unmet_penalty: float = 0.25,
+    basket_utility: bool = True,
+    cascade_ranking: bool = True,
 ) -> dict[str, Any]:
     """Run a deterministic discrete-event SimPy virtual dark store simulation."""
     behavior = {**SYNTHETIC_BEHAVIOR_ASSUMPTIONS, **(behavior_config or {})}
+    planning = policy in ("barc", "greedy")
+    if policy not in ("baseline", "barc", "greedy", "none", "inventory") or not 0 <= warmup_days < days:
+        raise ValueError("Invalid policy or warm-up duration")
+    if matched and n_stores != 1:
+        raise ValueError("Matched evaluation requires one store")
     rng = random.Random(seed)
     catalog, base_initial_stock = generate_synthetic_catalog(n_skus=n_skus, seed=seed)
     sku_map = {item["product_id"]: item for item in catalog}
@@ -193,7 +208,8 @@ def run_simulation(
     popularity_weights = [1.0 / ((i + 1) ** 0.7) for i in range(len(catalog))]
 
     if db_path is None:
-        db_path = DEFAULT_SYNTHETIC_DIR / f"dark_store_{n_stores}s_{days}d_seed{seed}.sqlite"
+        suffix = "" if policy == "baseline" else f"_{policy}"
+        db_path = DEFAULT_SYNTHETIC_DIR / f"dark_store_{n_stores}s_{days}d_seed{seed}{suffix}.sqlite"
     if str(db_path) != ":memory:":
         p = Path(db_path)
         if p.exists():
@@ -239,10 +255,57 @@ def run_simulation(
         "substitution_acceptances": 0,
         "stockout_events": 0,
     }
+    if matched:
+        stats["same_basket_induced_stockouts"] = 0
+    demand_digest = hashlib.sha256()
     order_seq = 0
+    managed = {sid: set() for sid in store_ids}
+    quotas = {sid: {} for sid in store_ids}
+    policy_reviews = 0
+    policy_fallbacks = 0
+    if planning:
+        from src import optimization, risk
+        _, substitute_map = risk._build_catalog_and_substitutes(conn, similarity_fn=sim_fn)
+
+    def _barc_review(store_id):
+        nonlocal policy_reviews, policy_fallbacks
+        acceptance = behavior["substitute_acceptance_prob"]
+        risks = risk.predict_cascading_risk(
+            conn, store_id, env.now, n_scenarios=4, seed=seed,
+            substitute_acceptance_prob=acceptance, substitute_map=substitute_map,
+        )
+        if not cascade_ranking:
+            for row in risks["sku_risks"]:
+                row["cascade_stockout_probability"] = row["independent_stockout_probability"]
+                row["cascade_expected_unmet"] = row["independent_expected_unmet"]
+        problem = optimization.build_problem(
+            conn, store_id, env.now, risks["sku_risks"], substitute_map, budget=barc_budget,
+            lead_hours=max(lead_time_range_hours), acceptance=acceptance,
+            holding_daily=behavior["holding_cost_per_unit_day"],
+        )
+        problem.unmet_cost = unmet_penalty
+        if not basket_utility:
+            problem.items = {sku: replace(item, basket_bonus=0) for sku, item in problem.items.items()}
+        plan = optimization.optimize(problem, policy="greedy" if policy == "greedy" else "joint",
+                                     time_limit=solver_time_limit)
+        policy_reviews += 1
+        policy_fallbacks += int(plan["fallback"])
+        managed[store_id] = set(problem.items)
+        quotas[store_id] = {(a["requested"], a["supply"]): a["requested_units"] for a in plan["allocations"]
+                            if a["period"] == 0 and a["requested"] != a["supply"]}
+        for sku, qty in plan["replenishments"].items():
+            _schedule_replenishment(store_id, sku, qty, env.now)
+        return problem.budget_cents - round(100 * plan["procurement_spend"]), max(
+            0, problem.headroom - sum(plan["replenishments"].values()))
+
+    def _expire_stock(store_id: str) -> None:
+        units, cost = expire_batches(conn, store_id, env.now)
+        stats["wastage_units"] += units
+        stats["wastage_cost"] += cost
 
     def _schedule_replenishment(store_id: str, sku_id: str, ordered_qty: int, ordered_at: float) -> None:
-        lead = rng.uniform(lead_time_range_hours[0], lead_time_range_hours[1])
+        supplier = random.Random(f"{seed}/{store_id}/{sku_id}/{ordered_at}") if matched else rng
+        lead = supplier.uniform(lead_time_range_hours[0], lead_time_range_hours[1])
         rep_id = create_replenishment_order(
             conn=conn,
             store_id=store_id,
@@ -258,6 +321,11 @@ def run_simulation(
 
         env.process(_deliver())
 
+    def _choice(sku_id: str, kind: str) -> float:
+        if matched:
+            return random.Random(f"{seed}/{order_seq}/{sku_id}/{kind}").random()
+        return rng.random()
+
     def _customer_process(store_id: str) -> Any:
         nonlocal order_seq
         while True:
@@ -268,6 +336,8 @@ def run_simulation(
             if env.now >= total_hours:
                 break
 
+            if planning or matched:
+                _expire_stock(store_id)
             order_seq += 1
             order_id = f"ORD_{store_id}_{order_seq:06d}"
             stats["total_orders"] += 1
@@ -292,6 +362,8 @@ def run_simulation(
 
             for sku in chosen_skus:
                 req_qty = rng.randint(1, 2)
+                if matched:
+                    demand_digest.update(repr((env.now, sku["product_id"], req_qty, req_dietary, budget_mult)).encode())
                 sku_id = sku["product_id"]
                 requested_total_val += req_qty * sku["price"]
                 stats["requested_units"] += req_qty
@@ -318,10 +390,15 @@ def run_simulation(
                     continue
 
                 # Out of stock or partial stock encountered
+                if matched:
+                    diverted = sum(it["fulfilled_qty"] for it in item_records
+                                   if it["is_substituted"] and it["fulfilled_sku_id"] == sku_id)
+                    if avail + diverted >= req_qty:
+                        stats["same_basket_induced_stockouts"] += 1
                 stats["stockout_events"] += 1
                 record_stockout_event(conn, store_id, sku_id, env.now, f"Requested {req_qty}, avail {avail}")
 
-                if avail > 0 and rng.random() < behavior["partial_purchase_prob"]:
+                if avail > 0 and _choice(sku_id, "partial") < behavior["partial_purchase_prob"]:
                     batch_allocs = reserve_stock(conn, store_id, sku_id, avail, env.now)
                     allocations.append((sku_id, batch_allocs))
                     any_partial = True
@@ -347,17 +424,28 @@ def run_simulation(
                     "max_budget": req_qty * sku["price"] * budget_mult,
                     "required_dietary_tags": req_dietary,
                 }
-                recs = recommend_substitutes(
+                recs = [] if policy == "none" and env.now >= warmup_days * 24 else recommend_substitutes(
                     requested_product=sku,
                     candidates=catalog,
                     inventory=avail_map,
                     constraints=constraints,
                     similarity_fn=sim_fn,
-                    top_k=3,
+                    top_k=len(catalog) if (planning or policy == "inventory") and env.now >= warmup_days * 24 else 3,
                 )
+                if policy == "inventory" and env.now >= warmup_days * 24:
+                    recs.sort(key=lambda r: -(avail_map[r["product_id"]] - r["units_needed"]
+                                              - sku_map[r["product_id"]]["reorder_point"]))
+                if planning:
+                    recs = [r for r in recs if
+                            (sku_id not in managed[store_id] and r["product_id"] not in managed[store_id])
+                            or quotas[store_id].get((sku_id, r["product_id"]), 0) >= req_qty]
                 if recs:
+                    if planning:
+                        key = (sku_id, recs[0]["product_id"])
+                        if key in quotas[store_id]:
+                            quotas[store_id][key] -= req_qty
                     stats["substitution_offers"] += 1
-                    if rng.random() < behavior["substitute_acceptance_prob"]:
+                    if _choice(sku_id, "accept") < behavior["substitute_acceptance_prob"]:
                         top_sub = recs[0]
                         sub_id = top_sub["product_id"]
                         sub_units = int(top_sub["units_needed"])
@@ -397,7 +485,8 @@ def run_simulation(
                 )
 
             # Decide whether customer abandons entire basket on unmet item
-            abandoned = any_unmet and (rng.random() < behavior["abandon_on_unmet_prob"])
+            abandon_rng = random.Random(f"{seed}/{order_seq}/abandon") if matched else rng
+            abandoned = any_unmet and abandon_rng.random() < behavior["abandon_on_unmet_prob"]
             if abandoned:
                 stats["abandoned_orders"] += 1
                 abandoned_items = []
@@ -477,23 +566,39 @@ def run_simulation(
             yield env.timeout(4.0)
             if env.now >= total_hours:
                 break
+            if matched or planning:
+                _expire_stock(store_id)
             oh_oo = get_on_hand_and_on_order(conn, store_id)
+            if planning and env.now >= warmup_days * 24:
+                remaining_budget, free_space = _barc_review(store_id)
+            elif matched or planning:
+                remaining_budget = round(barc_budget * 100)
+                free_space = max(0, storage_capacity - sum(sum(pair) for pair in oh_oo.values()))
             for sku in catalog:
                 sid = sku["product_id"]
                 on_hand, on_order = oh_oo.get(sid, (0, 0))
                 if on_hand + on_order <= sku["reorder_point"]:
-                    _schedule_replenishment(store_id, sid, sku["reorder_qty"], env.now)
+                    qty = sku["reorder_qty"]
+                    if matched or planning:
+                        if sid in managed[store_id]:
+                            continue
+                        cost_cents = round(100 * sku["cost"])
+                        qty = min(qty, free_space, remaining_budget // cost_cents if cost_cents else free_space)
+                        remaining_budget -= qty * cost_cents
+                        free_space -= qty
+                    if qty:
+                        _schedule_replenishment(store_id, sid, qty, env.now)
 
     def _daily_maintenance_process(store_id: str) -> Any:
         while True:
             yield env.timeout(24.0)
             if env.now > total_hours:
                 break
-            exp_units, exp_cost = expire_batches(conn, store_id, env.now)
-            stats["wastage_units"] += exp_units
-            stats["wastage_cost"] += exp_cost
+            _expire_stock(store_id)
 
             total_oh = sum(get_available_inventory(conn, store_id).values())
+            if matched and env.now == warmup_days * 24:
+                continue
             stats["holding_cost"] += total_oh * behavior["holding_cost_per_unit_day"]
 
     for sid in store_ids:
@@ -501,7 +606,16 @@ def run_simulation(
         env.process(_replenishment_process(sid))
         env.process(_daily_maintenance_process(sid))
 
+    if warmup_days:
+        env.run(until=24 * warmup_days)
+        for key in stats:
+            stats[key] = 0
     env.run(until=total_hours)
+    if matched:
+        # Daily charges belong to the day ending at the boundary.
+        for sid in store_ids:
+            _expire_stock(sid)
+            stats["holding_cost"] += sum(get_available_inventory(conn, sid).values()) * behavior["holding_cost_per_unit_day"]
 
     conservation = verify_inventory_conservation(conn)
     conn.close()
@@ -554,8 +668,15 @@ def run_simulation(
         "inventory_conservation": conservation,
     }
 
+    if planning:
+        result["config"].update(policy=policy, budget_per_review=barc_budget, solver_time_limit=solver_time_limit)
+        result["metrics"].update(barc_reviews=policy_reviews, barc_fallbacks=policy_fallbacks)
+    if matched:
+        result["metrics"]["same_basket_induced_stockouts"] = stats["same_basket_induced_stockouts"]
+        result["demand_digest"] = demand_digest.hexdigest()
     if metrics_path is None:
-        metrics_path = DEFAULT_SYNTHETIC_DIR / f"sim_metrics_{n_stores}s_{days}d_seed{seed}.json"
+        suffix = "" if policy == "baseline" else f"_{policy}"
+        metrics_path = DEFAULT_SYNTHETIC_DIR / f"sim_metrics_{n_stores}s_{days}d_seed{seed}{suffix}.json"
     metrics_path.parent.mkdir(parents=True, exist_ok=True)
     metrics_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
     return result
@@ -577,6 +698,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
     rn.add_argument("--orders-per-hour", type=float, default=3.5)
     rn.add_argument("--storage-capacity", type=int, default=5000)
     rn.add_argument("--use-embeddings", action="store_true")
+    rn.add_argument("--policy", choices=("baseline", "barc"), default="baseline")
+    rn.add_argument("--solver-time-limit", type=float, default=2.0)
     return parser
 
 
@@ -595,6 +718,8 @@ def main(argv: list[str] | None = None) -> int:
             base_orders_per_hour=args.orders_per_hour,
             storage_capacity=args.storage_capacity,
             use_embeddings=args.use_embeddings,
+            policy=args.policy,
+            solver_time_limit=args.solver_time_limit,
         )
         print(json.dumps(res, indent=2))
     return 0

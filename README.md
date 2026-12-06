@@ -136,3 +136,11 @@ The demo uses the saved Stage 07 cascade rankings at hour 672, two affected SKUs
 The reported objective combines expected net contribution with a synthetic basket-service bonus of up to 0.50 per served requested unit, weighted by prior multi-line basket frequency. Net contribution includes sold-unit margin, holding, expiry and a separate 0.25 service cost per unmet unit. CP-SAT uses millionth-unit coefficients and breaks ties by buying fewer units. Stage 07's unmet-demand reduction measures a different comparison. Neither result establishes realized profit or abandonment impact.
 
 The simulator accepts `--policy barc` on its `run` command. It replans every four hours using four seeded cascade scenarios, applies first-period offer quotas after checking live customer constraints, and schedules purchases with the simulator's delivery delays. Unmanaged SKUs use the remaining review budget and space. A time limit or infeasibility triggers the greedy policy. The default simulator policy is the existing reorder-point policy.
+
+## Stage 09 ? Matched policy evaluation
+
+Run `python -m src.evaluation quick` for seeds 42, 43 and 44, a common one-day similarity-policy warm-up and seven scored days in one 20-SKU store. Every policy receives the same customer stream, keyed customer preferences, per-SKU supplier delays, four-hour reviews and 60.00 review budget. Inventory-aware offers prioritize physical stock above the reorder point after filling the pack. Greedy and BARC share the Stage 08 planning inputs and objectives.
+
+Quick mode also runs three fixed BARC variants on the first seed: a 2.00 unmet-unit penalty (default 0.25), zero basket utility, and independent-risk subset ranking. Direct-demand reserves remain active in the ranking ablation. Extended mode uses 14 days and evaluates variants on every seed. Both accept `--days`, `--seeds`, `--warmup`, `--solver-limit` and `--output`.
+
+Results under `artifacts/evaluation/<mode>/` include per-run metrics, paired differences, summary statistics and a profit/fulfilment plot. Procurement measures order commitments. Profit uses sold-unit costs. The induced-stockout count covers earlier substitute reservations in the same basket that suffice to explain a later shortage. Cross-order attribution is unresolved.
