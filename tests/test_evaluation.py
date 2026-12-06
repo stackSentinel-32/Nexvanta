@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from src import evaluation
+from src.simulator import SCENARIOS
 
 
 def test_matched_demand_policy_isolation_and_reproducibility():
@@ -53,3 +54,46 @@ def test_paired_aggregation_matches_by_seed():
     frame.loc[0,"demand_digest"] = "different"
     with pytest.raises(ValueError, match="demand"):
         evaluation.summarize(frame)
+
+
+def test_disruption_is_reproducible_and_matched_with_stockout_attribution():
+    scenario = SCENARIOS["supplier-disruption"]
+
+    def run(policy):
+        trace = {}
+        row = evaluation.run_case(42, policy, 2, 1, 1, 60, scenario=scenario, trace=trace)
+        row.pop("runtime_seconds")
+        return row, trace
+
+    baseline, reference = run("none")
+    observed, trace = run("similarity")
+    assert run("similarity") == (observed, trace)
+    assert baseline["requested_units"] == observed["requested_units"]
+    assert baseline["delayed_supplier_orders"] and observed["delayed_supplier_orders"]
+    assert reference["arrivals"].keys() & trace["arrivals"].keys()
+    assert observed["multiple_compatible_offers"] > 0
+    assert observed["prior_substitution_stockouts"] > 0
+    assert observed["stockout_events"] == sum(observed[k] for k in (
+        "prior_substitution_stockouts", "same_basket_only_stockouts", "combined_substitution_stockouts",
+        "original_or_unresolved_stockouts",
+    ))
+    paired = evaluation.compare_to_no_substitution(observed, trace, baseline, reference)
+    assert paired["policy_only_stockouts"] - paired["no_substitution_only_stockouts"] == (
+        observed["stockout_events"] - baseline["stockout_events"]
+    )
+
+
+def test_counterfactual_requires_matching_arrivals():
+    row = {"demand_digest": "same"}
+    with pytest.raises(ValueError, match="Supplier"):
+        evaluation.compare_to_no_substitution(
+            row, {"arrivals": {(4, "SYN_001"): 16}}, row, {"arrivals": {(4, "SYN_001"): 20}},
+        )
+
+def test_service_development_run_conserves_and_reports_forecast_separately():
+    row = evaluation.run_case(41, "barc-v2", 1, 1, 0, 60, scenario=SCENARIOS["normal"], compare_service=True)
+    assert row["reviews"] == 6 and row["fallback_frequency"] == 1
+    assert row["requested_units_fulfilled"] <= row["requested_units"]
+    assert row["mean_service_slack"] >= 0
+    assert 0 <= row["forecast_completed_baskets"] <= row["representative_baskets"]
+    assert 0 <= row["basket_completion_rate"] <= 1

@@ -97,9 +97,12 @@ def test_snapshot_ignores_future_baskets_and_orders_and_counts_storewide_space()
 
     basket(1, [a, c])
     before = barc.build_problem(conn, "S", 4, ranking, subs)
+    contextual = barc.build_problem(conn, "S", 4, ranking, subs, basket_context=True)
+    assert contextual.baskets and all(lines == {a: 1, c: 1} for _, lines in contextual.baskets)
     basket(5, [b, c])
     create_replenishment_order(conn, "S", b, 5, 7, 10)
     assert before == barc.build_problem(conn, "S", 4, ranking, subs)
+    assert contextual == barc.build_problem(conn, "S", 4, ranking, subs, basket_context=True)
     assert before.headroom == 2
     assert before.items[a].basket_bonus == 0.5 and before.items[b].basket_bonus == 0
     conn.close()
@@ -153,3 +156,57 @@ def test_simulator_consumes_only_current_review_substitute_quota(tmp_path, monke
     """, (a, b)))
     conn.close()
     assert actual and all(0 < n <= quotas[t] for t, n in actual.items())
+
+def test_v2_whole_basket_changes_economic_choice():
+    items = {s: barc.Item(price, 1, 0.5) for s, price in [("A", 2), ("B", 2), ("C", 5)]}
+    p = barc.Problem(items, [barc.Lot(s, 0, 2, 1, new=True) for s in items],
+                     {(0, s): 1 for s in items}, {}, 1, 2, 200, holding_per_period=0,
+                     baskets=[(0, {"A": 1, "B": 1})])
+    v1 = barc.optimize(p)
+    v2 = barc.optimize(p, "v2", service=barc.ServicePolicy(completion_value=5, target=0))
+    assert "C" in v1["replenishments"]
+    assert v2["replenishments"] == {"A": 1, "B": 1}
+    assert v2["forecast_completed_baskets"] == 1 and v2["basket_utility"] == 5
+    assert v2["objective"] == 6.75 and not v2["constraint_violations"]
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_v2_complete_lines_acceptance_multipack_and_unreachable_target(limit):
+    p = replace(coupled(), items={s: barc.Item(3, 1, 0) for s in "ABCD"},
+                lots=[barc.Lot("C", 0, 2, 4), barc.Lot("D", 0, 2, 1)], periods=1,
+                demand={(0, "A"): 4, (0, "B"): 2}, acceptance=0.5, budget_cents=0,
+                packs={("A","C"): 2, ("B","D"): 1}, baskets=[(0, {"A": 2, "B": 1})] * 2,
+                cascade_risk={"C": 0.5})
+    r = barc.optimize(p, "v2", limit, service=barc.ServicePolicy(target=1, slack_cost=2, cascade_cost=1))
+    assert r["fallback"] == (limit == 0)
+    assert r["expected_served"] == 1.5 and r["service_slack"] == 4.5
+    # Only one complete bundle can be offered. Its two independent line decisions both must accept.
+    assert r["forecast_completed_baskets"] == 0.25 and r["cascade_penalty"] == 1
+    assert r["constraint_violations"] == []
+    assert r["objective"] == pytest.approx(r["expected_net_contribution"] + 0.75 - 9 - 1)
+    incomplete = replace(p, lots=p.lots[:1])
+    assert barc.optimize(incomplete, "v2")["forecast_completed_baskets"] == 0
+
+
+def test_service_premium_changes_feasible_service_and_releases_slack():
+    p = replace(coupled(), items={"A": barc.Item(1, 2, 0)}, lots=[barc.Lot("A", 0, 2, 1, True)],
+                periods=1, demand={(0, "A"): 1}, budget_cents=200, packs={}, unmet_cost=0)
+    assert barc.optimize(p, "v2", service=barc.ServicePolicy(target=1, slack_cost=0))["service_slack"] == 1
+    assert barc.optimize(p, "v2", service=barc.ServicePolicy(target=1, slack_cost=2))["service_slack"] == 0
+
+def test_v2_cascade_protection_prices_expected_redirected_packs():
+    p = replace(coupled(), items={"A": barc.Item(3, 1, 0), "B": barc.Item(4, 1, 0),
+                                  "C": barc.Item(3, 1, 0)},
+                lots=[barc.Lot(s, 0, 2, 1) for s in ("B", "C")], periods=1,
+                demand={(0, "A"): 1}, packs={("A", "B"): 1, ("A", "C"): 1}, cascade_risk={"B": 1})
+    def supply(cost):
+        plan = barc.optimize(p, "v2", service=barc.ServicePolicy(cascade_cost=cost))
+        return plan["allocations"][0]["supply"]
+    assert supply(0) == "B"
+    assert supply(2) == "C"
+
+def test_high_acceptance_keeps_residual_rejection_risk():
+    p = replace(coupled(), demand={(0, "A"): 1}, baskets=[(0, {"A": 1})], acceptance=0.9999)
+    plan = barc.optimize(p, "v2", service=barc.ServicePolicy(target=1))
+    assert plan["forecast_completed_baskets"] == pytest.approx(0.9999)
+    assert plan["service_slack"] == pytest.approx(0.001)

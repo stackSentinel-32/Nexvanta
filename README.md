@@ -176,4 +176,31 @@ The seed snapshot is `dataset/synthetic/dark_store_1s_2d_seed42.sqlite`. If it i
 
 ### Experimental results and limitations
 
-Across three matched Stage 09 seeds, BARC versus greedy averaged **+41.04 realized profit**, **+0.65 percentage points unit fulfilment** and **?1.24 percentage points basket completion**. These are synthetic results. Stockout attribution is limited to directly attributable same-basket substitution events. The console uses a bounded eight-scenario cascade estimate. Advancing time processes stock events with the existing simulator inventory rules. Manual checkout supplies new customer demand, and BARC decisions stay in preview.
+Across three matched Stage 09 seeds, BARC versus greedy averaged **+41.04 realized profit**, **+0.65 percentage points unit fulfilment** and **1.24 percentage points lower basket completion**. These are synthetic results. Stockout attribution is limited to directly attributable same-basket substitution events. The console uses a bounded eight-scenario cascade estimate. Advancing time processes stock events with the existing simulator inventory rules. Manual checkout supplies new customer demand, and BARC decisions stay in preview.
+
+## Stage 12: Simulation realism
+
+```powershell
+python -m src.evaluation scenario-smoke
+```
+
+The smoke run prints results for one seed, one warm-up day and two scored days. It compares no substitution, similarity ranking and inventory-aware ranking on 60 SKUs. Use `--skus` for 60-100 SKUs. The richer catalog includes three brands per product type, multiple pack sizes and shared dietary traits. Pass a `Scenario` to `run_simulation` to configure the inputs. Stage 09 quick and extended modes keep their original settings.
+
+| Scenario | Synthetic inputs |
+| --- | --- |
+| Normal | Hourly demand profile with 8-20 hour supplier lead times |
+| Demand surge | Double the arrival rate daily from 16:00 up to 21:00 |
+| Supplier disruption | Add 18 hours for dairy, bakery and produce orders placed during the first 24 scored hours |
+| Perishable inventory | One-day shelf life for bakery and produce, two days for dairy |
+
+Within each scenario, policies share customer events, preferences, keyed supplier lead times and a 60.00 budget per four-hour review. Fresh receipts start their shelf life on arrival. Batches become unavailable at expiry. Procurement measures committed orders, while profit deducts sold-unit costs, holding and wastage.
+
+Stockout logs distinguish shortages covered by restoring unexpired, previously sold substitute packs from shortages that also require releasing same-basket reservations. The batch comparison holds other withdrawals, receipts and expiry fixed. The matched no-substitution run separately reports which original requests were short in only one policy. Those differences include changes in basket decisions and replenishment. They cannot isolate individual causal chains.
+
+## Stage 13: BARC V2 service-level planning
+
+Run `python -m src.evaluation service-dev` for the bounded seed-41 comparison (60 SKUs, one warm-up day, two scored days). All three policies use the same basket sampling rule, decision budget, forecasts and four-hour review interval. Each samples up to four complete patterns from the latest 128 observed requested baskets, fitting them into period demand with at most 14 managed SKUs. Forecast completions refer to that sample across overlapping 24-hour plans. Realized basket completion comes from distinct simulated customer orders.
+
+Select V1 with `--policy barc` or V2 with `--policy barc-v2` on the simulator's `run` command. V2 adds 3.00 per expected completed representative basket to expected net contribution, charges 2.00 per expected requested unit below an 85% target, and charges 0.40 per expected redirected physical pack weighted by its supply SKU's cascade stockout probability. Net contribution already includes the 0.25 unmet-unit service cost. V2 replaces the V1 item-level basket bonus. Each complete basket consumes offers for every required line. With k substitute lines and independent acceptance decisions, its completion probability is acceptance raised to k. The service constraint uses conservative thousandths of a unit and allows penalized slack.
+
+Use `--completion-value`, `--unmet-penalty`, `--service-target`, `--slack-cost`, and `--cascade-cost` to change those synthetic assumptions. V2 retains the greedy fallback and caps CP-SAT at three seconds per review. Only first-period quotas are available to arriving customers. The simulator checks actual availability, dietary constraints, customer budgets and acceptance at order time.

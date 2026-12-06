@@ -18,7 +18,8 @@ from src.database import (
     seed_store_and_catalog,
     verify_inventory_conservation,
 )
-from src.simulator import generate_synthetic_catalog, run_simulation
+from src.recommendation import recommend_substitutes
+from src.simulator import SCENARIOS, _stockout_origin, generate_synthetic_catalog, run_simulation
 
 
 def _mini_catalog() -> tuple[list[dict], dict[str, int]]:
@@ -178,3 +179,49 @@ def test_simulation_exercises_substitutions_under_high_demand(tmp_path: Path) ->
     assert res["metrics"]["requested_units_fulfilled"] + res["metrics"]["unmet_units"] == res["metrics"]["requested_units"]
     assert res["metrics"]["physical_units_sold"] == res["inventory_conservation"]["sold_units"]
     assert res["inventory_conservation"]["conserved"] is True
+
+
+@pytest.mark.parametrize("size", [60, 100])
+def test_scenario_catalog_has_affordable_cross_brand_and_pack_alternatives(size):
+    catalog, inventory = generate_synthetic_catalog(size, scenario=SCENARIOS["normal"])
+    assert len(inventory) == size
+    for sku in catalog:
+        candidates = {p["product_id"]: p for p in catalog if p["brand"] != sku["brand"]}
+        recs = recommend_substitutes(
+            sku, list(candidates.values()), inventory,
+            {"max_budget": 1.6 * sku["price"], "required_dietary_tags": sku["dietary_tags"]},
+        )
+        assert len(recs) >= 2
+        assert any(candidates[r["product_id"]]["quantity"] != sku["quantity"] for r in recs)
+        for rec in recs:
+            assert candidates[rec["product_id"]]["product_type"] == sku["product_type"]
+            assert rec["units_needed"] * candidates[rec["product_id"]]["quantity"] >= sku["quantity"]
+
+
+@pytest.mark.parametrize(("prior", "same_basket", "origin"), [
+    (0, 0, "original_or_unresolved"),
+    (1, 0, "original_or_unresolved"),
+    (2, 0, "prior_substitution"),
+    (0, 2, "same_basket"),
+    (1, 1, "combined"),
+])
+def test_stockout_origin_requires_enough_restored_physical_units(prior, same_basket, origin):
+    assert _stockout_origin(0, 2, prior, same_basket) == origin
+
+
+def test_perishable_batches_expire_on_schedule_and_conserve(tmp_path):
+    db_path = tmp_path / "perishable.sqlite"
+    result = run_simulation(days=2, n_skus=60, base_orders_per_hour=0,
+                            scenario=SCENARIOS["perishable-inventory"], db_path=db_path,
+                            metrics_path=tmp_path / "metrics.json")
+    assert result["metrics"]["wastage_units"] > 0
+    assert result["inventory_conservation"]["conserved"]
+    conn = get_connection(db_path)
+    try:
+        expired = conn.execute("""SELECT DISTINCT sim_time, shelf_life_days FROM inventory_events
+                                  JOIN products USING(sku_id) WHERE event_type='expire'""").fetchall()
+        assert {r["shelf_life_days"] for r in expired} == {1, 2}
+        for row in expired:
+            assert row["sim_time"] == pytest.approx(24 * row["shelf_life_days"])
+    finally:
+        conn.close()

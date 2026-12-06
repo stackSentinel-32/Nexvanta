@@ -7,7 +7,8 @@ import json
 import math
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from time import perf_counter
 
 import pandas as pd
@@ -32,6 +33,19 @@ class Lot:
     new: bool = False
 
 
+@dataclass(frozen=True)
+class ServicePolicy:
+    completion_value: float = 3.0
+    target: float = 0.85
+    slack_cost: float = 2.0
+    cascade_cost: float = 0.40
+
+    def __post_init__(self):
+        if not 0 <= self.target <= 1 or any(not math.isfinite(x) or x < 0 for x in
+                (self.completion_value, self.slack_cost, self.cascade_cost)):
+            raise ValueError("Invalid basket value, service target or protection costs")
+
+
 @dataclass
 class Problem:
     items: dict[str, Item]
@@ -44,6 +58,8 @@ class Problem:
     acceptance: float = 0.65
     holding_per_period: float = 0.02 / 6
     unmet_cost: float = 0.25  # Incremental service cost, excludes lost margin.
+    baskets: list[tuple[int, dict[str, int]]] = field(default_factory=list)
+    cascade_risk: dict[str, float] = field(default_factory=dict)
 
     def __post_init__(self):
         if not 0 <= self.acceptance <= 1 or self.budget_cents < 0 or self.periods < 1:
@@ -59,6 +75,12 @@ class Problem:
         for lot in self.lots:
             if lot.sku not in self.items or lot.start < 0 or not isinstance(lot.units, int) or lot.units < 0:
                 raise ValueError("Invalid inventory lot")
+        for t, lines in self.baskets:
+            if not lines or any(not isinstance(n, int) or not 0 < n <= self.demand.get((t, s), 0)
+                                for s, n in lines.items()):
+                raise ValueError("Basket lines must fit forecast demand in their period")
+        if any(not 0 <= v <= 1 for v in self.cascade_risk.values()):
+            raise ValueError("Invalid cascade risk probability")
 
 
 @dataclass
@@ -66,6 +88,7 @@ class Plan:
     orders: Counter = field(default_factory=Counter)  # lot index -> physical units
     offers: Counter = field(default_factory=Counter)  # (period, request, supply) -> requested units
     draws: Counter = field(default_factory=Counter)   # (period, lot index, substituted) -> physical units
+    expected_baskets: float | None = None
 
 
 def _direct_reserve(p):
@@ -94,6 +117,14 @@ def _carrying_cost(p, lot, start):
 
 def _prob(p, sub):
     return p.acceptance if sub else 1.0
+
+
+def _service_target(p, service):
+    return math.ceil(Decimal(str(service.target)) * 1000 * sum(p.demand.values()))
+
+
+def _service_weight(p, sub):
+    return int(Decimal(str(_prob(p, sub))) * 1000)
 
 
 def _greedy(p, reserve):
@@ -151,7 +182,38 @@ def _greedy(p, reserve):
     return plan
 
 
-def _joint(p, reserve, seconds):
+def _basket_terms(model, p, offers, service, reward):
+    """Assign full lines to offer channels once. k substituted lines all accept with probability a**k."""
+    claims = {}
+    modes = []
+    for index, (period, lines) in enumerate(p.baskets):
+        complete = model.new_bool_var(f"complete_{index}")
+        by_count = [model.new_bool_var(f"basket_{index}_subs_{k}") for k in range(len(lines) + 1)]
+        model.add(sum(by_count) == complete)
+        substitutions = []
+        for sku, units in lines.items():
+            choices = []
+            for key in offers:
+                t, req, supply = key
+                if (t, req) != (period, sku):
+                    continue
+                assigned = model.new_bool_var(f"basket_{index}_{req}_{supply}")
+                choices.append(assigned)
+                claims.setdefault(key, []).append(units * assigned)
+                if supply != req:
+                    substitutions.append(assigned)
+            model.add(sum(choices) == complete)
+        model.add(sum(substitutions) == sum(k * flag for k, flag in enumerate(by_count)))
+        for k, flag in enumerate(by_count):
+            probability = p.acceptance ** k
+            modes.append((flag, probability))
+            reward.append(flag * round(1_000_000 * service.completion_value * probability))
+    for key, assignments in claims.items():
+        model.add(sum(assignments) <= offers[key])
+    return modes
+
+
+def _joint(p, reserve, seconds, service=None):
     model = cp_model.CpModel()
     orders, offers, draws = {}, {}, {}
     reward = []
@@ -172,6 +234,8 @@ def _joint(p, reserve, seconds):
             physical.setdefault((t, sku, sub), []).append(pack * var)
             margin = pack * (p.items[sku].price - p.items[sku].cost)
             unit_reward = _prob(p, sub) * (margin + p.items[req].basket_bonus + p.unmet_cost)
+            if service and sub:
+                unit_reward -= p.acceptance * pack * p.cascade_risk.get(sku, 0) * service.cascade_cost
             reward.append(var * round(1_000_000 * unit_reward))
         model.add(sum(demand_vars) <= n)
 
@@ -200,6 +264,15 @@ def _joint(p, reserve, seconds):
         model.add(sum(use) == sum(sources.get(key, [])))
     model.add(sum(orders.values()) <= p.headroom)
     model.add(sum(v * round(100 * p.items[p.lots[i].sku].cost) for i, v in orders.items()) <= p.budget_cents)
+    modes = []
+    if service:
+        modes = _basket_terms(model, p, offers, service, reward)
+        # Thousandths of a requested unit, with a positive-part shortfall.
+        target = _service_target(p, service)
+        expected = sum(_service_weight(p, req != sku) * v for (_, req, sku), v in offers.items())
+        slack = model.new_int_var(0, target, "service_slack")
+        model.add_max_equality(slack, [0, target - expected])
+        reward.append(-round(1000 * service.slack_cost) * slack)
     # Lexicographic objective: one micro-unit of utility dominates any order-count tie-break.
     max_order = min(max(0, p.headroom), sum(p.lots[i].units for i in orders))
     model.maximize((max_order + 1) * sum(reward) - sum(orders.values()))
@@ -209,12 +282,13 @@ def _joint(p, reserve, seconds):
     solver.parameters.random_seed = 42
     status = solver.solve(model)
     if status != cp_model.OPTIMAL:
-        return None, solver.status_name(status)
+        return None, solver.status_name(status), solver.wall_time
 
     def values(variables):
         return Counter({k: solver.value(v) for k, v in variables.items() if solver.value(v)})
 
-    return Plan(values(orders), values(offers), values(draws)), "OPTIMAL"
+    completions = sum(prob for flag, prob in modes if solver.value(flag)) if service else None
+    return Plan(values(orders), values(offers), values(draws), completions), "OPTIMAL", solver.wall_time
 
 
 def _report(p, plan, reserve):
@@ -282,18 +356,57 @@ def _report(p, plan, reserve):
                 objective=round(net + bonus, 4))
 
 
-def optimize(problem: Problem, policy="joint", time_limit=2.0):
-    if policy not in ("greedy", "joint") or time_limit < 0 or not math.isfinite(time_limit):
+def _fallback_baskets(p, plan):
+    remaining = plan.offers.copy()
+    expected = 0.0
+    for t, lines in p.baskets:
+        claims = {}
+        for req, n in lines.items():
+            options = [key for key in remaining if key[:2] == (t, req) and remaining[key] >= n]
+            if not options:
+                break
+            key = min(options, key=lambda key: (req != key[2], key[2]))
+            claims[key] = n
+        else:
+            remaining.subtract(claims)
+            expected += p.acceptance ** sum(req != sku for _, req, sku in claims)
+    return expected
+
+
+def optimize(problem: Problem, policy="joint", time_limit=2.0, *, service=None, measure_solver=False):
+    if policy not in ("greedy", "joint", "v2") or time_limit < 0 or not math.isfinite(time_limit):
         raise ValueError("Invalid policy or time limit")
+    if policy == "v2":
+        if time_limit > 3:
+            raise ValueError("V2 solver limit is at most three seconds")
+        service = service or ServicePolicy()
+        # Whole-basket utility replaces V1's per-unit basket bonus.
+        problem = replace(problem, items={s: replace(item, basket_bonus=0) for s, item in problem.items.items()})
+    elif service is not None:
+        raise ValueError("Service policy settings apply to V2")
     start = perf_counter()
     reserve = _direct_reserve(problem)
     plan, status = None, "GREEDY"
-    if policy == "joint":
-        plan, status = _joint(problem, reserve, time_limit)
-    fallback = policy == "joint" and plan is None
+    solver_seconds = 0.0
+    if policy != "greedy":
+        plan, status, solver_seconds = _joint(problem, reserve, time_limit, service)
+    fallback = policy != "greedy" and plan is None
     if plan is None:
         plan = _greedy(problem, reserve)
     result = _report(problem, plan, reserve)
+    if measure_solver or service:
+        result["solver_seconds"] = solver_seconds
+        completions = plan.expected_baskets if plan.expected_baskets is not None else _fallback_baskets(problem, plan)
+        result.update(forecast_completed_baskets=completions, representative_baskets=len(problem.baskets))
+    if service:
+        credited = sum(_service_weight(problem, req != sku) * n for (_, req, sku), n in plan.offers.items())
+        slack = max(0, _service_target(problem, service) - credited) / 1000
+        pressure = sum(a["physical_units"] * problem.acceptance * problem.cascade_risk.get(a["supply"], 0)
+                       for a in result["allocations"] if a["supply"] != a["requested"])
+        bonus = service.completion_value * completions
+        result.update(basket_utility=bonus, service_slack=round(slack, 3), cascade_penalty=pressure * service.cascade_cost,
+                      objective=round(result["expected_net_contribution"] + bonus - slack * service.slack_cost
+                                      - pressure * service.cascade_cost, 4))
     explanations = [f"Protected {sum(reserve.values())} forecast direct units across the horizon.",
                     f"Reserved complete physical packs for offers at synthetic acceptance {problem.acceptance:g}."]
     for a in result["allocations"]:
@@ -312,8 +425,34 @@ def optimize(problem: Problem, policy="joint", time_limit=2.0):
 REVIEW_HOURS = 4
 
 
+def _historical_baskets(conn, store, now, selected, demand, periods):
+    """Pick up to four complete 2–5 line patterns from the latest 128 observed requests."""
+    rows = conn.execute("""
+        WITH recent AS (SELECT order_id, sim_time FROM orders WHERE store_id=? AND sim_time<=?
+                        ORDER BY sim_time DESC, order_id DESC LIMIT 128)
+        SELECT order_id, requested_sku_id, SUM(requested_qty) FROM recent JOIN order_items USING(order_id)
+        GROUP BY order_id, requested_sku_id ORDER BY sim_time DESC, order_id DESC, requested_sku_id
+    """, (store, now))
+    history = {}
+    for order, sku, qty in rows:
+        history.setdefault(order, {})[sku] = qty
+    anchors = set(selected)
+    counts = Counter(tuple(lines.items()) for lines in history.values()
+                     if 2 <= len(lines) <= 5 and anchors.intersection(lines))
+    patterns = []
+    for signature, _ in counts.most_common():
+        lines = dict(signature)
+        fits = any(all(demand[t, s] >= n for s, n in lines.items()) for t in range(periods))
+        if fits and len(selected.union(lines)) <= 14:
+            selected.update(lines)
+            patterns.append(lines)
+            if len(patterns) == 4:
+                break
+    return patterns
+
+
 def build_problem(conn, store, now, risks, substitutes, *, budget=60.0, lead_hours=12.0,
-                  acceptance=0.65, holding_daily=0.02, horizon=24, affected=2):
+                  acceptance=0.65, holding_daily=0.02, horizon=24, affected=2, basket_context=False):
     """Build a store snapshot. All time-dependent queries use the same decision cutoff."""
     if horizon < REVIEW_HOURS or horizon % REVIEW_HOURS or affected < 1 or lead_hours < 0:
         raise ValueError("Use whole review periods, a positive subset size and a nonnegative lead")
@@ -321,11 +460,23 @@ def build_problem(conn, store, now, risks, substitutes, *, budget=60.0, lead_hou
                                            -r["cascade_expected_unmet"], r["sku_id"]))
     selected = {r["sku_id"] for r in ranking[:affected]}
     for sku in sorted(selected):
-        selected.update(rec["product_id"] for rec in substitutes[sku][:2])
+        selected.update(rec["product_id"] for rec in substitutes.get(sku, ())[:2])
     if not selected:
         raise ValueError("No affected SKUs for this store")
     batches, scheduled, meta = risk.extract_inventory_snapshot(conn, store, now)
     forecasts = risk.forecast_hourly_demand(risk.extract_hourly_requested_demand(conn, store, now), now, horizon)
+    periods = horizon // REVIEW_HOURS
+    forecasts_by_period = {}
+    for s in (forecasts if basket_context else selected):
+        # Round cumulative demand once to avoid inflating slow-moving SKUs.
+        cumulative = 0.0
+        previous = 0
+        for t in range(periods):
+            cumulative += sum(forecasts[s][t * REVIEW_HOURS:(t + 1) * REVIEW_HOURS])
+            target = math.ceil(round(1.10 * cumulative, 8))
+            forecasts_by_period[t, s] = target - previous
+            previous = target
+    patterns = _historical_baskets(conn, store, now, selected, forecasts_by_period, periods) if basket_context else []
     # Historical incidence in distinct multi-line requested baskets, including abandoned baskets.
     rows = conn.execute("""
         WITH lines AS (
@@ -341,17 +492,9 @@ def build_problem(conn, store, now, risks, substitutes, *, budget=60.0, lead_hou
     peak = max(counts.values(), default=1)
     items = {s: Item(meta[s]["price"], meta[s]["cost"], 0.5 * counts.get(s, 0) / peak)
              for s in sorted(selected)}
-    periods = horizon // REVIEW_HOURS
-    demand, lots = {}, []
+    demand = {key: qty for key, qty in forecasts_by_period.items() if key[1] in selected}
+    lots = []
     for s in items:
-        # Round cumulative demand once. Per-hour rounding would inflate slow-moving SKUs.
-        cumulative = 0.0
-        previous = 0
-        for t in range(periods):
-            cumulative += sum(forecasts[s][t * REVIEW_HOURS:(t + 1) * REVIEW_HOURS])
-            target = math.ceil(round(1.10 * cumulative, 8))
-            demand[t, s] = target - previous
-            previous = target
         for b in batches[s]:
             end = math.floor((b["expiry_hour"] - now) / REVIEW_HOURS)
             if b["expiry_hour"] > now:
@@ -379,9 +522,18 @@ def build_problem(conn, store, now, risks, substitutes, *, budget=60.0, lead_hou
         if start < periods:
             lots.append(Lot(s, start, end, supplier_limits[s], new=True))
     packs = {(s, rec["product_id"]): int(rec["units_needed"]) for s in items
-             for rec in substitutes[s] if rec["product_id"] in items}
+             for rec in substitutes.get(s, ()) if rec["product_id"] in items}
+    baskets = []
+    remaining = demand.copy()
+    for t in range(periods):
+        for lines in patterns:
+            if all(remaining[t, s] >= n for s, n in lines.items()):
+                baskets.append((t, lines))
+                for s, n in lines.items():
+                    remaining[t, s] -= n
+    cascade = {r["sku_id"]: r["cascade_stockout_probability"] for r in ranking if r["sku_id"] in items}
     return Problem(items, lots, demand, packs, periods, headroom, round(100 * budget),
-                   acceptance, holding_daily * REVIEW_HOURS / 24)
+                   acceptance, holding_daily * REVIEW_HOURS / 24, baskets=baskets, cascade_risk=cascade)
 
 
 def main(argv=None):
