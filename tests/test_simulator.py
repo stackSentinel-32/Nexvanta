@@ -19,7 +19,13 @@ from src.database import (
     verify_inventory_conservation,
 )
 from src.recommendation import recommend_substitutes
-from src.simulator import SCENARIOS, _stockout_origin, generate_synthetic_catalog, run_simulation
+from src.simulator import (
+    SCENARIOS,
+    STOCKOUT_ORIGIN_METRIC_KEYS,
+    _stockout_origin,
+    generate_synthetic_catalog,
+    run_simulation,
+)
 
 
 def _mini_catalog() -> tuple[list[dict], dict[str, int]]:
@@ -225,3 +231,37 @@ def test_perishable_batches_expire_on_schedule_and_conserve(tmp_path):
             assert row["sim_time"] == pytest.approx(24 * row["shelf_life_days"])
     finally:
         conn.close()
+
+
+def test_combined_stockout_origin_mapping_and_counter():
+    expected_keys = {
+        "prior_substitution_stockouts",
+        "same_basket_only_stockouts",
+        "combined_substitution_stockouts",
+        "original_or_unresolved_stockouts",
+    }
+    assert set(STOCKOUT_ORIGIN_METRIC_KEYS.values()) == expected_keys
+    for prior, same_basket in ((0, 0), (2, 0), (0, 2), (1, 1)):
+        origin = _stockout_origin(0, 2, prior, same_basket)
+        assert STOCKOUT_ORIGIN_METRIC_KEYS[origin] in expected_keys
+
+
+def test_simulation_closes_sqlite_connection_on_exception(monkeypatch):
+    import tempfile
+    from src import simulator
+
+    def fail_conservation(_conn):
+        raise RuntimeError("simulated failure")
+
+    monkeypatch.setattr(simulator, "verify_inventory_conservation", fail_conservation)
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "store.sqlite"
+        with pytest.raises(RuntimeError, match="simulated failure"):
+            run_simulation(
+                days=1,
+                n_skus=10,
+                seed=1,
+                db_path=db_path,
+                metrics_path=Path(tmp) / "metrics.json",
+            )
+        # Exiting TemporaryDirectory() must succeed on Windows without PermissionError [WinError 32]
