@@ -1394,17 +1394,62 @@ export function Planner() {
                 Optimization policy
                 <select
                   aria-label="Optimization policy"
-                  value={settings.policy}
+                  disabled={settings.policy === "v2"}
+                  value={settings.policy === "v2" ? "joint" : settings.policy}
                   onChange={(e) => {
-                    set({ ...settings, policy: e.target.value as "joint" | "greedy" | "v2" });
+                    set({ ...settings, policy: e.target.value as "joint" | "greedy" });
                     show(undefined);
                   }}
                 >
                   <option value="joint">BARC V1 (Recommended joint)</option>
                   <option value="greedy">Greedy baseline</option>
-                  <option value="v2">BARC V2 (Experimental service-floor)</option>
                 </select>
               </label>
+              <details
+                style={{
+                  border: "1px solid var(--border)",
+                  borderRadius: "var(--radius-ctrl)",
+                  padding: "8px 10px",
+                  background: "var(--bg)",
+                }}
+              >
+                <summary
+                  style={{
+                    cursor: "pointer",
+                    fontSize: 12,
+                    fontWeight: 500,
+                    color: "var(--muted)",
+                  }}
+                >
+                  Advanced / Experimental algorithms
+                </summary>
+                <div style={{ marginTop: 8, display: "grid", gap: 6 }}>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      color: "var(--text)",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label="Use BARC V2 (Experimental)"
+                      checked={settings.policy === "v2"}
+                      onChange={(e) => {
+                        set({ ...settings, policy: e.target.checked ? "v2" : "joint" });
+                        show(undefined);
+                      }}
+                    />
+                    <span>BARC V2 (Experimental service-floor)</span>
+                  </label>
+                  <span style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.4 }}>
+                    Experimental variant; underperformed BARC V1 in Stage 14 profit evaluations.
+                  </span>
+                </div>
+              </details>
               {fields.map(([key, title, min, max, step]) => (
                 <label key={key}>
                   {title}

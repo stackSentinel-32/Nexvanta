@@ -250,8 +250,11 @@ def create_app(directory: Path | None = None, public_demo: bool | None = None):
 
     @app.post("/api/orders", status_code=201)
     def checkout(body: Checkout):
-        if is_public and not order_limiter.allow():
-            raise HTTPException(429, "Order rate limit exceeded in public demo mode. Please retry shortly.")
+        if is_public:
+            if not order_limiter.allow():
+                raise HTTPException(429, "Order rate limit exceeded in public demo mode. Please retry shortly.")
+            if len(body.lines) > 10 or any(line.quantity > 10 for line in body.lines):
+                raise HTTPException(422, "Public demo orders are limited to 10 lines and 10 units per item.")
         oid = str(body.request_id)
         if len({line.sku for line in body.lines}) != len(body.lines):
             raise HTTPException(422, "Combine duplicate SKUs in one line")
@@ -290,7 +293,9 @@ def create_app(directory: Path | None = None, public_demo: bool | None = None):
                                   outcome="substituted" if line.accepted_substitute else "fulfilled"))
             order = dict(order_id=oid, store_id=STORE, sim_time=now, status="completed",
                          requested_total_value=round(requested,2), fulfilled_total_value=round(total,2))
-            db.finalize_order_atomically(conn, order, items, allocations, commit=True)
+            db.finalize_order_atomically(conn, order, items, allocations, commit=not is_public)
+            if is_public:
+                conn.rollback()
             return order
 
     @app.get("/api/forecasts")

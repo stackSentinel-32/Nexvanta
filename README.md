@@ -6,6 +6,16 @@ StockRescue addresses a core operational trade-off in micro-fulfilment: when an 
 
 ---
 
+## Live Demo
+
+**Live Demo:** [Launch StockRescue](https://stockrescue-production.up.railway.app/)
+
+The application is deployed on Railway using Docker. The public demonstration includes inventory intelligence, cascading stockout prediction, BARC optimization previews, experimental comparisons, and Gemini-powered assistants.
+
+> The service may experience a cold start after inactivity. All operational data is synthetic and intended for demonstration purposes.
+
+---
+
 ## Project Highlights
 
 - **85 synthetic experiments** across **6 policies** and **4 operational scenarios** (`72` main evaluation runs on seeds `42–44` plus `13` development ablations on seed `41`).

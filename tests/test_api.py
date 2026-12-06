@@ -103,6 +103,14 @@ def test_public_demo_restrictions_and_rate_limits(tmp_path):
         assert health.json()["public_demo"] is True
         assert client.post("/api/demo/reset").status_code == 403
         assert client.post("/api/demo/advance", json={"hours": 12}).status_code == 403
+
+        before_inv = client.get("/api/inventory").json()
+        item = next(row for row in before_inv if row["available"] >= 2)
+        assert client.post("/api/orders", json=payload(dict(sku=item["sku"], quantity=11))).status_code == 422
+        ok = client.post("/api/orders", json=payload(dict(sku=item["sku"], quantity=1)))
+        assert ok.status_code == 201
+        assert client.get("/api/inventory").json() == before_inv
+
         for _ in range(12):
             assert client.post("/api/optimization", json={"budget": 10, "time_limit": 3}).status_code == 200
         assert client.post("/api/optimization", json={"budget": 10, "time_limit": 1}).status_code == 429
