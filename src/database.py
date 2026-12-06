@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -437,9 +438,11 @@ def receive_replenishment(
     conn: sqlite3.Connection,
     replenishment_id: int,
     arrived_at: float,
+    *,
+    manage_transaction: bool = True,
 ) -> int:
     """Receive a replenishment shipment up to remaining store storage capacity."""
-    with conn:
+    with conn if manage_transaction else nullcontext():
         rep = conn.execute(
             "SELECT * FROM replenishments WHERE replenishment_id = ? AND status = 'ordered'",
             (replenishment_id,),
@@ -504,10 +507,12 @@ def expire_batches(
     conn: sqlite3.Connection,
     store_id: str,
     sim_time: float,
+    *,
+    manage_transaction: bool = True,
 ) -> tuple[int, float]:
     """Expire unreserved stock whose expiry_day <= current day; return (units, cost)."""
     current_day = float(sim_time) / 24.0
-    with conn:
+    with conn if manage_transaction else nullcontext():
         rows = conn.execute(
             """
             SELECT b.batch_id, b.sku_id, b.qty_on_hand, b.qty_reserved, p.cost

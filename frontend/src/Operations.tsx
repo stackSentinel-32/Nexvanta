@@ -75,6 +75,7 @@ export function Overview({ revision }: Props) {
     available: number;
     skus: number;
     hourly: Point[];
+    simulation_hour: number;
   }>("overview", revision);
   const orders = useData<
     {
@@ -86,7 +87,7 @@ export function Overview({ revision }: Props) {
   >("orders?limit=6", revision);
   if (!data) return <State error={error} />;
   const byHour = new Map(data.hourly.map((p) => [p.hour, p]));
-  const end = data.hourly.at(-1)?.hour ?? 0;
+  const end = data.simulation_hour;
   const hourly = Array.from({ length: Math.min(24, end + 1) }, (_, i) => {
     const hour = Math.max(0, end - 23) + i;
     return byHour.get(hour) ?? { hour, requested: 0, served: 0 };

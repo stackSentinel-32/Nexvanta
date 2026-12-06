@@ -13,6 +13,9 @@ export async function api<T>(
   });
   if (!response.ok) {
     const err = await response.json().catch(() => ({}));
+    if (response.status >= 500 && typeof err.detail !== "string") {
+      throw new Error("Store API unavailable. Start the backend and refresh.");
+    }
     throw new Error(
       typeof err.detail === "string"
         ? err.detail

@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from src.api import create_app
+from src import api, database
 
 
 @pytest.fixture
@@ -62,3 +63,33 @@ def test_competing_orders_never_oversell(client):
         return client.post("/api/orders",json=payload(dict(sku=item["product_id"],quantity=item["available"]))).status_code
     with ThreadPoolExecutor(2) as pool:
         assert sorted(pool.map(buy, range(2))) == [201,409]
+
+
+def test_advance_and_reset_preserve_seed_and_results(client, tmp_path):
+    results = api.ROOT / "artifacts/evaluation/quick/summary.json"
+    originals = {path: path.read_bytes() for path in (api.SOURCE, results)}
+    stock = client.get("/api/inventory").json()
+    assert client.post("/api/demo/advance", json={"hours": 25}).status_code == 422
+    advance = client.post("/api/demo/advance", json={"hours": 12}).json()
+    assert advance["simulation_hour"] == 60 and advance["received"] > 0
+    assert client.get("/api/risks").json()["as_of_hour"] == 60
+    assert client.get("/api/inventory").json() != stock
+    conn = database.get_connection(tmp_path / "console.sqlite")
+    try:
+        assert database.verify_inventory_conservation(conn)["conserved"]
+    finally:
+        conn.close()
+    item = next(row for row in stock if row["available"] > 0)
+    assert client.post("/api/orders", json=payload(dict(sku=item["sku"], quantity=1))).json()["sim_time"] == 60
+    assert client.post("/api/demo/reset").json()["simulation_hour"] == 48
+    assert client.get("/api/inventory").json() == stock
+    assert client.get("/api/risks").json()["as_of_hour"] == 48
+    assert all(path.read_bytes() == original for path, original in originals.items())
+
+
+def test_missing_seed_keeps_reset_available(tmp_path, monkeypatch):
+    monkeypatch.setattr(api, "SOURCE", tmp_path / "absent.sqlite")
+    with TestClient(create_app(tmp_path)) as client:
+        assert client.get("/api/health").status_code == 503
+        assert client.post("/api/demo/reset").status_code == 503
+    assert not (tmp_path / "console.sqlite").exists()

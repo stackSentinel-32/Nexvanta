@@ -12,7 +12,7 @@ import {
   SlidersHorizontal,
   Warehouse,
 } from "lucide-react";
-import { useData, type Health } from "./api";
+import { api, useData, type Health } from "./api";
 import { Overview, Inventory, Risks, Planner, Results } from "./Operations";
 import { Shopping } from "./Shopping";
 import "./style.css";
@@ -32,7 +32,27 @@ const pages = [
 function App() {
   const [page, setPage] = useState(0),
     [revision, refresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
   const health = useData<Health>("health", revision);
+  async function updateDemo(reset: boolean) {
+    if (reset && !window.confirm("Reset the demo and discard demo orders and basket?")) return;
+    setBusy(true);
+    setNotice("");
+    try {
+      const result = await api<{simulation_hour: number; received?: number; expired?: number}>(
+        reset ? "demo/reset" : "demo/advance", reset ? {} : {hours: 12},
+      );
+      if (reset) sessionStorage.removeItem("stockrescue-basket");
+      setNotice(reset ? "Demo restored to hour " + result.simulation_hour :
+        "Hour " + result.simulation_hour + " · " + result.received + " units received · " + result.expired + " expired");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Demo update failed.");
+    } finally {
+      refresh(n => n + 1);
+      setBusy(false);
+    }
+  }
   const views = [
     <Overview revision={revision} />,
     <Shopping revision={revision} changed={() => refresh((n) => n + 1)} />,
@@ -58,6 +78,7 @@ function App() {
               aria-current={page === i ? "page" : undefined}
               className={page === i ? "active" : ""}
               onClick={() => setPage(i)}
+              disabled={busy}
             >
               <Icon size={18} />
               {name}
@@ -71,7 +92,7 @@ function App() {
       <main>
         <div className="top">
           <span>
-            <Warehouse size={16} /> {health.data?.store || "Demo store"}
+            <Warehouse size={16} /> {health.data ? health.data.store + " · Hour " + health.data.simulation_hour : "Demo store"}
           </span>
           <span className="status">
             <Activity size={14} />
@@ -97,6 +118,12 @@ function App() {
               <RefreshCw size={17} />
             </button>
           </header>
+          {page === 0 && <section className="panel">
+            <header><h2>Demo controls</h2><small>Process scheduled deliveries and expiry</small></header>
+            <button disabled={busy || !health.data} onClick={() => updateDemo(false)}>Advance 12 hours</button>{" "}
+            <button disabled={busy} onClick={() => updateDemo(true)}>Reset demo</button>
+            {notice && <p className="notice" role="status">{notice}</p>}
+          </section>}
           {views[page]}
         </div>
       </main>

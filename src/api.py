@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager, closing, contextmanager
 from functools import lru_cache
 from pathlib import Path
 from threading import Lock
+from tempfile import TemporaryDirectory
 from typing import Annotated
 from uuid import UUID
 
@@ -19,6 +20,7 @@ from src.simulator import build_catalog_similarity_fn
 ROOT = Path(__file__).resolve().parents[1]
 STORE = "STORE_01"
 HOUR = 48
+MAX_HOUR = HOUR + 14 * 24
 SOURCE = ROOT / "dataset/synthetic/dark_store_1s_2d_seed42.sqlite"
 Sku = Annotated[str, Field(pattern=r"^SYN_[0-9]{3}$")]
 Units = Annotated[int, Field(strict=True, ge=1, le=50)]
@@ -46,27 +48,61 @@ class Planning(Input):
     time_limit: float = Field(default=1, gt=0, le=3)
 
 
+class Advance(Input):
+    hours: Annotated[int, Field(strict=True, ge=1, le=24)]
+
+
 def create_app(directory: Path | None = None):
     path = (directory or Path(os.getenv("STOCKRESCUE_DEMO_DIR", ROOT / "artifacts/demo"))) / "console.sqlite"
     risk_cache = {}
-    risk_lock = Lock()
+    demo_lock = Lock()
+
+    def initialize():
+        if not SOURCE.is_file():
+            raise HTTPException(503, "Demo seed missing. Generate it with python -m src.simulator smoke, then reset.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=path.parent) as temp:
+            draft = Path(temp) / "console.sqlite"
+            with closing(db.get_connection(draft)) as target, closing(
+                sqlite3.connect(SOURCE.as_uri() + "?mode=ro", uri=True)
+            ) as source:
+                source.backup(target)
+                prepare(target)
+            draft.replace(path)
+        risk_cache.clear()
+
+    def prepare(conn):
+        with conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS demo_clock (hour INTEGER NOT NULL)")
+            conn.execute("INSERT INTO demo_clock SELECT ? WHERE NOT EXISTS (SELECT 1 FROM demo_clock)", (HOUR,))
+            db.expire_batches(conn, STORE, clock(conn))
+        catalog, subs = risk._build_catalog_and_substitutes(conn)
+        similarity = build_catalog_similarity_fn(catalog)
+        app.state.catalog = {p["product_id"]: p for p in catalog}
+        app.state.subs = subs
+        app.state.similarity = similarity
+
+    def clock(conn):
+        return conn.execute("SELECT hour FROM demo_clock").fetchone()[0]
 
     @contextmanager
     def session(write=False):
-        with closing(db.get_connection(path)) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield conn
+        with demo_lock:
+            if not path.is_file():
+                raise HTTPException(503, "Demo database unavailable. Restore the seed snapshot and reset the demo.")
+            with closing(db.get_connection(path)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield conn
 
     @asynccontextmanager
     async def lifespan(app):
-        with closing(db.get_connection(path)) as conn:
-            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='products'").fetchone():
-                with closing(sqlite3.connect(SOURCE.as_uri() + "?mode=ro", uri=True)) as source:
-                    source.backup(conn)
-            db.expire_batches(conn, STORE, HOUR)
-            catalog, app.state.subs = risk._build_catalog_and_substitutes(conn)
-            app.state.catalog = {p["product_id"]: p for p in catalog}
-            app.state.similarity = build_catalog_similarity_fn(catalog)
+        if path.is_symlink() or (path.exists() and path.stat().st_nlink > 1):
+            raise RuntimeError("The demo database must be a separate file")
+        if path.is_file():
+            with closing(db.get_connection(path)) as conn:
+                prepare(conn)
+        elif SOURCE.is_file():
+            initialize()
         yield
 
     app = FastAPI(title="StockRescue synthetic store", lifespan=lifespan)
@@ -84,21 +120,47 @@ def create_app(directory: Path | None = None):
 
     def scores(conn, acceptance):
         revision = conn.execute("SELECT MAX(event_id) FROM inventory_events").fetchone()[0]
-        key = (revision, acceptance)
-        with risk_lock:
-            if key not in risk_cache:
-                result = risk.predict_cascading_risk(conn, STORE, HOUR, n_scenarios=8,
-                            substitute_acceptance_prob=acceptance, substitute_map=app.state.subs)
-                if len(risk_cache) >= 4:
-                    risk_cache.clear()
-                risk_cache[key] = result
-            return risk_cache[key]
+        now = clock(conn)
+        key = (revision, now, acceptance)
+        if key not in risk_cache:
+            result = risk.predict_cascading_risk(conn, STORE, now, n_scenarios=8,
+                        substitute_acceptance_prob=acceptance, substitute_map=app.state.subs)
+            if len(risk_cache) >= 4:
+                risk_cache.clear()
+            risk_cache[key] = result
+        return risk_cache[key]
 
     @app.get("/api/health")
     def health():
         with session() as conn:
-            conn.execute("SELECT 1").fetchone()
-        return dict(status="online", environment="Synthetic", store=STORE, simulation_hour=HOUR)
+            now = clock(conn)
+        return dict(status="online", environment="Synthetic", store=STORE, simulation_hour=now)
+
+    @app.post("/api/demo/reset")
+    def reset():
+        with demo_lock:
+            initialize()
+        return dict(simulation_hour=HOUR)
+
+    @app.post("/api/demo/advance")
+    def advance(body: Advance):
+        with session(True) as conn:
+            now = clock(conn)
+            target = now + body.hours
+            if target > MAX_HOUR:
+                raise HTTPException(422, f"Demo clock caps at hour {MAX_HOUR}. Reset to start over.")
+            arrivals = conn.execute("""SELECT replenishment_id, expected_arrival FROM replenishments
+                WHERE store_id=? AND status='ordered' AND expected_arrival<=?
+                ORDER BY expected_arrival, replenishment_id""", (STORE, target)).fetchall()
+            received = expired = 0
+            for arrival in arrivals:
+                event_hour = max(now, arrival["expected_arrival"])
+                expired += db.expire_batches(conn, STORE, event_hour, manage_transaction=False)[0]
+                received += db.receive_replenishment(conn, arrival["replenishment_id"], event_hour,
+                                                     manage_transaction=False)
+            expired += db.expire_batches(conn, STORE, target, manage_transaction=False)[0]
+            conn.execute("UPDATE demo_clock SET hour=?", (target,))
+        return dict(simulation_hour=target, received=received, expired=expired)
 
     @app.get("/api/products")
     def products():
@@ -118,13 +180,14 @@ def create_app(directory: Path | None = None):
     @app.get("/api/overview")
     def overview():
         with session() as conn:
+            now = clock(conn)
             totals = dict(conn.execute("""SELECT COUNT(*) orders, SUM(status='completed') completed,
                 ROUND(SUM(fulfilled_total_value),2) revenue FROM orders WHERE store_id=?""",(STORE,)).fetchone())
             hourly = conn.execute("""SELECT CAST(sim_time AS INTEGER) hour, SUM(requested_qty) requested,
                 SUM(requested_qty-unmet_qty) served FROM orders JOIN order_items USING(order_id)
                 WHERE store_id=? GROUP BY 1 ORDER BY 1""",(STORE,)).fetchall()
             stock = db.get_available_inventory(conn, STORE)
-        return dict(**totals, available=sum(stock.values()), skus=len(app.state.catalog),
+        return dict(**totals, available=sum(stock.values()), skus=len(app.state.catalog), simulation_hour=now,
                     hourly=[dict(r) for r in hourly])
 
     @app.get("/api/orders")
@@ -144,6 +207,7 @@ def create_app(directory: Path | None = None):
         if len({line.sku for line in body.lines}) != len(body.lines):
             raise HTTPException(422, "Combine duplicate SKUs in one line")
         with session(True) as conn:
+            now = clock(conn)
             prior = conn.execute("SELECT * FROM orders WHERE order_id=?", (oid,)).fetchone()
             if prior:
                 saved = sorted(tuple(r) for r in conn.execute("""SELECT requested_sku_id, requested_qty,
@@ -166,7 +230,7 @@ def create_app(directory: Path | None = None):
                     units = offer["units_needed"]
                 sku = supplied["product_id"]
                 try:
-                    allocations.append((sku, db.reserve_stock(conn, STORE, sku, units, HOUR)))
+                    allocations.append((sku, db.reserve_stock(conn, STORE, sku, units, now)))
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from exc
                 requested += line.quantity * original["price"]
@@ -175,7 +239,7 @@ def create_app(directory: Path | None = None):
                                   fulfilled_qty=units, unmet_qty=0, is_substituted=int(line.sku != sku),
                                   unit_price=supplied["price"], unit_cost=supplied["cost"],
                                   outcome="substituted" if line.accepted_substitute else "fulfilled"))
-            order = dict(order_id=oid, store_id=STORE, sim_time=HOUR, status="completed",
+            order = dict(order_id=oid, store_id=STORE, sim_time=now, status="completed",
                          requested_total_value=round(requested,2), fulfilled_total_value=round(total,2))
             db.finalize_order_atomically(conn, order, items, allocations, commit=True)
             return order
@@ -183,8 +247,9 @@ def create_app(directory: Path | None = None):
     @app.get("/api/forecasts")
     def forecasts():
         with session() as conn:
-            history = risk.extract_hourly_requested_demand(conn, STORE, HOUR)
-        means = risk.forecast_hourly_demand(history, HOUR, 24)
+            now = clock(conn)
+            history = risk.extract_hourly_requested_demand(conn, STORE, now)
+        means = risk.forecast_hourly_demand(history, now, 24)
         return {sku: values.tolist() for sku, values in means.items()}
 
     @lru_cache(maxsize=1)
@@ -207,7 +272,7 @@ def create_app(directory: Path | None = None):
     @app.post("/api/optimization")
     def preview(body: Planning):
         with session() as conn:
-            problem = optimization.build_problem(conn, STORE, HOUR, scores(conn, body.acceptance)["sku_risks"],
+            problem = optimization.build_problem(conn, STORE, clock(conn), scores(conn, body.acceptance)["sku_risks"],
                         app.state.subs, budget=body.budget, lead_hours=body.lead_hours, acceptance=body.acceptance)
         return dict(preview=True, **optimization.optimize(problem, time_limit=body.time_limit))
 

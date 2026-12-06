@@ -137,7 +137,7 @@ The reported objective combines expected net contribution with a synthetic baske
 
 The simulator accepts `--policy barc` on its `run` command. It replans every four hours using four seeded cascade scenarios, applies first-period offer quotas after checking live customer constraints, and schedules purchases with the simulator's delivery delays. Unmanaged SKUs use the remaining review budget and space. A time limit or infeasibility triggers the greedy policy. The default simulator policy is the existing reorder-point policy.
 
-## Stage 09 ? Matched policy evaluation
+## Stage 09: Matched policy evaluation
 
 Run `python -m src.evaluation quick` for seeds 42, 43 and 44, a common one-day similarity-policy warm-up and seven scored days in one 20-SKU store. Every policy receives the same customer stream, keyed customer preferences, per-SKU supplier delays, four-hour reviews and 60.00 review budget. Inventory-aware offers prioritize physical stock above the reorder point after filling the pack. Greedy and BARC share the Stage 08 planning inputs and objectives.
 
@@ -145,18 +145,35 @@ Quick mode also runs three fixed BARC variants on the first seed: a 2.00 unmet-u
 
 Results under `artifacts/evaluation/<mode>/` include per-run metrics, paired differences, summary statistics and a profit/fulfilment plot. Procurement measures order commitments. Profit uses sold-unit costs. The induced-stockout count covers earlier substitute reservations in the same basket that suffice to explain a later shortage. Cross-order attribution is unresolved.
 
-## Stage 10 ? Local operations console
+## Stage 10?11: Local operations console and final demo
 
-From the project root, launch the API and React frontend in separate PowerShell terminals.
+Use Python 3.12 and Node.js 22.12+ for the console. From the project root, install dependencies and start the API in one PowerShell terminal.
 
 ```powershell
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
 ```
+
+Start the React app in a second terminal.
 
 ```powershell
 npm.cmd --prefix frontend ci
 npm.cmd --prefix frontend run dev
 ```
 
-Open http://127.0.0.1:5173 for the console or http://127.0.0.1:8000/docs for the API. The API seeds a persistent demo copy in `artifacts/demo/console.sqlite` from the existing two-day synthetic store snapshot. The simulation clock stays at hour 48. Orders change the demo ledger and optimization returns a preview. Experimental Results reads the saved Stage 09 quick summary. Basket associations use the separate Instacart benchmark namespace.
+Open the [console](http://127.0.0.1:5173) or [API documentation](http://127.0.0.1:8000/docs). Vite proxies requests to FastAPI. FastAPI stores orders and inventory in `artifacts/demo/console.sqlite` and calls the existing forecasting, compatibility, cascade and OR-Tools engines. Overview KPIs use the order and inventory ledgers. Experimental Results reads `artifacts/evaluation/quick/summary.json`. Basket associations use the separate Instacart benchmark namespace.
+
+### Demo walkthrough
+
+1. In Overview, select **Reset demo** and confirm. The API initializes a demo copy at hour 48 from the existing seed-42 two-day SQLite snapshot. Reset discards demo orders, stock changes and the active basket.
+2. In Customer Shopping, search for `SYN_001`. Add both available units to the basket and place the order. Add the same SKU again when its availability reaches zero.
+3. Explicitly accept a compatible alternative and place the order. Check Inventory for the substitute's physical pack deduction. Check Overview for the receipt and updated totals.
+4. Open **Risk Intelligence** to review independent and cascade estimates and incoming redirected demand. Open **BARC Optimization** and select **Preview decisions** to inspect suggested allocations and orders.
+5. In Overview, **Advance 12 hours** processes scheduled receipts and expiry. **Reset demo** restores the initial snapshot. The demo supports a maximum of 14 days beyond the initial hour.
+
+The seed snapshot is `dataset/synthetic/dark_store_1s_2d_seed42.sqlite`. If it is missing, run `python -m src.simulator smoke` to generate the seed at its default path, then use **Reset demo**. Keep a copy of saved Stage 09 and basket benchmark artifacts when moving the project. Those views report missing artifacts explicitly. Reset reads the seed and replaces only the demo database. Run the local API with its default single worker.
+
+### Experimental results and limitations
+
+Across three matched Stage 09 seeds, BARC versus greedy averaged **+41.04 realized profit**, **+0.65 percentage points unit fulfilment** and **?1.24 percentage points basket completion**. These are synthetic results. Stockout attribution is limited to directly attributable same-basket substitution events. The console uses a bounded eight-scenario cascade estimate. Advancing time processes stock events with the existing simulator inventory rules. Manual checkout supplies new customer demand, and BARC decisions stay in preview.
