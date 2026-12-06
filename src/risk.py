@@ -502,6 +502,7 @@ def predict_cascading_risk(
     max_cascade_depth: int = 3,
     top_k_substitutes: int = 3,
     similarity_fn: Callable[[str, list[str]], list[float]] | None = None,
+    substitute_map: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Compare independent vs cascade-aware stockout risk using matched demand scenarios.
 
@@ -512,9 +513,11 @@ def predict_cascading_risk(
     demand_df = extract_hourly_requested_demand(conn, store_id, as_of_hour)
     batches_by_sku, scheduled_by_sku, sku_meta = extract_inventory_snapshot(conn, store_id, as_of_hour)
     hourly_forecasts = forecast_hourly_demand(demand_df, as_of_hour, horizon_hours=horizon_hours)
-    _, sub_map = _build_catalog_and_substitutes(
-        conn, top_k_substitutes=top_k_substitutes, similarity_fn=similarity_fn
-    )
+    sub_map = substitute_map
+    if sub_map is None:
+        _, sub_map = _build_catalog_and_substitutes(
+            conn, top_k_substitutes=top_k_substitutes, similarity_fn=similarity_fn
+        )
 
     sku_ids = sorted(sku_meta.keys())
     n_skus = len(sku_ids)

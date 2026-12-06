@@ -10,3 +10,4 @@ simpy>=4.1.0
 matplotlib>=3.8.0
 ipykernel>=6.29.0
 pytest>=8.0.0
+ortools>=9.15,<10

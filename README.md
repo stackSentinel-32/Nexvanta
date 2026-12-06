@@ -122,3 +122,17 @@ Predict cascading stockout risks and compare independent vs cascade-aware risk o
 python -m src.risk cascade --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
 python -m src.risk evaluate-cascade --db-path dataset/synthetic/dark_store_1s_30d_seed42.sqlite --horizon 24
 ```
+
+## Stage 08 — BARC joint optimization
+
+Compare greedy allocation with OR-Tools CP-SAT on the same read-only synthetic store snapshot.
+
+```powershell
+python -m src.optimization --time-limit 2 --acceptance 0.65
+```
+
+The demo uses the saved Stage 07 cascade rankings at hour 672, two affected SKUs and their compatible alternatives. Six four-hour periods protect direct service against 110% of the cumulative Stage 06 demand forecast. Each offer reserves a full pack. Rejected stock incurs holding and applicable expiry cost through the horizon. New orders share a 60-unit currency budget, store-wide free space and per-SKU supplier limits from the synthetic reorder quantities.
+
+The reported objective combines expected net contribution with a synthetic basket-service bonus of up to 0.50 per served requested unit, weighted by prior multi-line basket frequency. Net contribution includes sold-unit margin, holding, expiry and a separate 0.25 service cost per unmet unit. CP-SAT uses millionth-unit coefficients and breaks ties by buying fewer units. Stage 07's unmet-demand reduction measures a different comparison. Neither result establishes realized profit or abandonment impact.
+
+The simulator accepts `--policy barc` on its `run` command. It replans every four hours using four seeded cascade scenarios, applies first-period offer quotas after checking live customer constraints, and schedules purchases with the simulator's delivery delays. Unmanaged SKUs use the remaining review budget and space. A time limit or infeasibility triggers the greedy policy. The default simulator policy is the existing reorder-point policy.
