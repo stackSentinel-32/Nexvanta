@@ -1,29 +1,27 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Apple,
-  Beef,
-  Coffee,
-  Cookie,
-  Milk,
-  Package,
+  MessageSquare,
   Plus,
   Search,
+  Send,
   ShoppingBasket,
-  Snowflake,
-  Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
-import { api, money, useData, type Product } from "./api";
-import { Panel, State } from "./ui";
+import { api, money, signedMoney, useData, type AssistantStatus, type Product } from "./api";
+import { Badge, Panel, State } from "./ui";
 
 type Offer = {
   product_id: string;
   name: string;
   units_needed: number;
   total_price: number;
+  available?: number;
+  explanation?: string;
 };
 type Line = { sku: string; quantity: number; offer?: Offer };
 type Cart = { id: string; lines: Line[] };
+
 type CustomerAssistantReply = {
   status: string;
   mode: string;
@@ -67,13 +65,17 @@ type CustomerAssistantReply = {
     reason: string;
   }[];
 };
+
 const empty = (): Cart => ({ id: crypto.randomUUID(), lines: [] });
+
 function Alternatives({
   line,
+  originalProduct,
   accept,
   revision,
 }: {
   line: Line;
+  originalProduct: Product;
   accept: (o: Offer) => void;
   revision: number;
 }) {
@@ -82,68 +84,105 @@ function Alternatives({
     revision,
   );
   if (!data) return <State error={error} />;
+  const origTotal = originalProduct.price * line.quantity;
+
   return (
-    <div className="alternatives">
-      {data.length
-        ? data.map((o) => (
-            <div key={o.product_id}>
-              <small>
-                {o.name} · {o.units_needed} pack(s) · {money(o.total_price)}
-              </small>
-              <button onClick={() => accept(o)}>Accept substitute</button>
+    <div className="sub-compare">
+      <div className="product-meta">
+        Original item: <strong style={{ color: "var(--text)" }}>{originalProduct.name}</strong> ({line.quantity} ×{" "}
+        {originalProduct.quantity} units · {money(origTotal)})
+      </div>
+      {data.length ? (
+        data.map((o) => {
+          const diff = o.total_price - origTotal;
+          return (
+            <div className="sub-option" key={o.product_id}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <strong style={{ fontSize: 12.5 }}>{o.name}</strong>
+                <Badge tone="info">{o.units_needed} pack(s)</Badge>
+              </div>
+              <div className="product-meta tnum">
+                Total: <strong style={{ color: "var(--text)" }}>{money(o.total_price)}</strong> (
+                <span className={diff <= 0 ? "pos-val" : undefined}>{signedMoney(diff)}</span> vs original)
+                {o.available !== undefined ? ` · ${o.available} avail` : ""}
+              </div>
+              {o.explanation && <small className="product-meta">{o.explanation}</small>}
+              <button className="primary" onClick={() => accept(o)}>
+                Accept replacement
+              </button>
             </div>
-          ))
-        : "No compatible stock available."}
+          );
+        })
+      ) : (
+        <small className="product-meta">No compatible in-stock replacement found.</small>
+      )}
     </div>
   );
 }
+
 export function Shopping({
   revision,
+  aiStatus,
   changed,
 }: {
   revision: number;
+  aiStatus?: AssistantStatus;
   changed: () => void;
 }) {
   const { data, error } = useData<Product[]>("products", revision);
-  const [search, filter] = useState(""),
-    [expanded, expand] = useState(""),
-    [message, notify] = useState(""),
-    [busy, wait] = useState(false),
-    [prompt, setPrompt] = useState(""),
-    [asking, setAsking] = useState(false),
-    [reply, setReply] = useState<CustomerAssistantReply>(),
-    [askError, setAskError] = useState("");
+  const [search, setSearch] = useState("");
+  const [catFilter, setCatFilter] = useState("all");
+  const [cardQty, setCardQty] = useState<Record<string, number>>({});
+  const [expanded, setExpanded] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const [assistantOpen, setAssistantOpen] = useState(false);
+  const [prompt, setPrompt] = useState("");
+  const [asking, setAsking] = useState(false);
+  const [reply, setReply] = useState<CustomerAssistantReply>();
+  const [askError, setAskError] = useState("");
+
   const [cart, setCart] = useState<Cart>(() => {
     try {
-      return (
-        JSON.parse(sessionStorage.getItem("stockrescue-basket") || "null") ||
-        empty()
-      );
+      return JSON.parse(sessionStorage.getItem("stockrescue-basket") || "null") || empty();
     } catch {
       return empty();
     }
   });
+
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0 });
+  }, [catFilter]);
+
   function save(lines: Line[]) {
     const next = { ...empty(), lines };
     sessionStorage.setItem("stockrescue-basket", JSON.stringify(next));
     setCart(next);
-    notify("");
+    setMessage("");
   }
+
   if (!data) return <State error={error} />;
+
   const products = new Map(data.map((p) => [p.product_id, p]));
-  const matching = data.filter((p) =>
-    (p.name + p.product_id + p.category)
-      .toLowerCase()
-      .includes(search.toLowerCase()),
-  );
+  const categories = ["all", ...Array.from(new Set(data.map((p) => p.category))).sort()];
+  const matching = data.filter((p) => {
+    if (catFilter !== "all" && p.category !== catFilter) return false;
+    const q = search.trim().toLowerCase();
+    if (!q) return true;
+    return (p.name + " " + p.product_id + " " + p.category + " " + p.brand).toLowerCase().includes(q);
+  });
+
+  const orderTotal = cart.lines.reduce((sum, l) => {
+    const p = products.get(l.sku);
+    return sum + (l.offer?.total_price ?? (p ? p.price * l.quantity : 0));
+  }, 0);
+
   async function checkout() {
-    wait(true);
-    notify("");
+    setBusy(true);
+    setMessage("");
     try {
-      const receipt = await api<{
-        order_id: string;
-        fulfilled_total_value: number;
-      }>("orders", {
+      const receipt = await api<{ order_id: string; fulfilled_total_value: number }>("orders", {
         request_id: cart.id,
         lines: cart.lines.map((l) => ({
           sku: l.sku,
@@ -152,21 +191,19 @@ export function Shopping({
         })),
       });
       save([]);
-      notify(
-        "Order confirmed · " +
-          money(receipt.fulfilled_total_value) +
-          " · " +
-          receipt.order_id,
+      setMessage(
+        `Order confirmed · ${money(receipt.fulfilled_total_value)} · Receipt ${receipt.order_id.slice(0, 12)}`,
       );
       changed();
     } catch (e) {
-      notify(String(e));
+      setMessage(e instanceof Error ? e.message : String(e));
     } finally {
-      wait(false);
+      setBusy(false);
     }
   }
+
   async function askCustomerAssistant(text: string) {
-    if (!text.trim()) return;
+    if (!text.trim() || asking) return;
     setAsking(true);
     setAskError("");
     try {
@@ -180,338 +217,429 @@ export function Shopping({
       setAsking(false);
     }
   }
+
   function addFromAssistant(sku: string, qty: number, offer?: Offer) {
     const existing = cart.lines.find((l) => l.sku === sku);
     const clamped = Math.min(50, Math.max(1, qty));
     save(
       existing
-        ? cart.lines.map((l) =>
-            l.sku === sku ? { sku, quantity: clamped, offer } : l,
-          )
+        ? cart.lines.map((l) => (l.sku === sku ? { sku, quantity: clamped, offer } : l))
         : [...cart.lines, { sku, quantity: clamped, offer }],
     );
   }
-  return (
-    <>
-      <Panel
-        title="Shopping assistant"
-        aside={
-          <span className="pill">
-            <Sparkles size={13} /> Read-only intent &amp; substitutes
-          </span>
-        }
-      >
-        <form
-          className="assistant-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            askCustomerAssistant(prompt);
-          }}
-        >
-          <input
-            aria-label="Describe what you want to shop for"
-            placeholder="e.g., 2 packs of vegan bread under $8, or organic yogurt, no substitutes"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            disabled={asking}
-          />
-          <button className="primary" disabled={asking || !prompt.trim()}>
-            {asking ? "Checking…" : "Find options"}
-          </button>
-        </form>
-        <div className="chips">
-          {[
-            "2 packs of vegan bread under $8",
-            "1 organic yogurt",
-            "vegan eggs under $6",
-          ].map((ex) => (
-            <button
-              type="button"
-              key={ex}
-              disabled={asking}
-              onClick={() => {
-                setPrompt(ex);
-                askCustomerAssistant(ex);
-              }}
-            >
-              {ex}
-            </button>
-          ))}
-        </div>
-        {askError && <p className="notice">{askError}</p>}
-        {reply && (
-          <div className="assistant-box">
-            <div className="tags">
-              <span className="pill">
-                {reply.mode === "gemini"
-                  ? "Gemini · " + (reply.model || "configured")
-                  : "Deterministic fallback"}
-              </span>
-              {reply.intent.product_type && (
-                <span className="pill">type: {reply.intent.product_type}</span>
-              )}
-              <span className="pill">qty: {reply.intent.quantity}</span>
-              {reply.intent.max_budget !== null && (
-                <span className="pill">
-                  budget: ${money(reply.intent.max_budget)}
-                </span>
-              )}
-              {reply.intent.dietary_tags.map((t) => (
-                <span className="pill" key={t}>
-                  {t}
-                </span>
-              ))}
-              {!reply.intent.allow_substitutes && (
-                <span className="pill">no substitutes</span>
-              )}
-            </div>
-            <p>{reply.message}</p>
-            {reply.action_notice && (
-              <p className="notice">{reply.action_notice}</p>
-            )}
-            {reply.primary_matches.length > 0 && (
-              <div className="alternatives">
-                {reply.primary_matches.map((m) => (
-                  <div key={m.product_id}>
-                    <small>
-                      <b>{m.name}</b> ({m.product_id}) · {m.available} available · $
-                      {money(m.unit_price)}/pack · total ${money(m.total_price)}
-                    </small>
-                    <button
-                      disabled={!m.in_stock_for_request || busy}
-                      onClick={() =>
-                        addFromAssistant(m.product_id, m.requested_units)
-                      }
-                    >
-                      {m.in_stock_for_request
-                        ? "Add to basket"
-                        : "Insufficient stock"}
-                    </button>
+
+  const basketPanel = (
+    <Panel
+      title="Basket & checkout"
+      subtitle={`${cart.lines.length} item line(s)`}
+      aside={
+        <span className="status-item tnum" style={{ color: "var(--muted)", fontSize: 12 }}>
+          <ShoppingBasket size={14} /> {money(orderTotal)}
+        </span>
+      }
+      className="basket-panel"
+    >
+      <fieldset disabled={busy} style={{ border: 0, margin: 0, padding: 0 }}>
+        {cart.lines.map((l) => {
+          const p = products.get(l.sku);
+          if (!p) return null;
+          return (
+            <div className="basket-line" key={l.sku}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                <div>
+                  <div style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</div>
+                  <div className="product-meta">
+                    Pack: {p.quantity} units · {money(p.price)}/pack
                   </div>
-                ))}
-              </div>
-            )}
-            {reply.substitutes.length > 0 && (
-              <div className="alternatives">
-                {reply.substitutes.map((s) => (
-                  <div key={s.product_id}>
-                    <small>
-                      Substitute for {s.anchor_name}: <b>{s.name}</b> (
-                      {s.product_id}) · {s.units_needed} pack(s) · $
-                      {money(s.total_price)} ({s.available} avail)
-                    </small>
-                    <small>{s.reason}</small>
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        addFromAssistant(s.anchor_sku, reply.intent.quantity, {
-                          product_id: s.product_id,
-                          name: s.name,
-                          units_needed: s.units_needed,
-                          total_price: s.total_price,
-                        })
-                      }
-                    >
-                      Add substitute to basket
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-            <small>{reply.approval_note}</small>
-          </div>
-        )}
-      </Panel>
-      <div className="shop">
-      <Panel
-        title="Product catalog"
-        aside={<small>{matching.length} SKUs</small>}
-      >
-        <label className="search">
-          <Search size={16} />
-          <input
-            placeholder="Search products or SKU"
-            value={search}
-            onChange={(e) => filter(e.target.value)}
-          />
-        </label>
-        <div className="catalog">
-          {matching.map((p) => {
-            const Icon =
-              (
-                {
-                  produce: Apple,
-                  beverages: Coffee,
-                  bakery: Cookie,
-                  dairy: Milk,
-                  pantry: Package,
-                  frozen: Snowflake,
-                } as Record<string, typeof Beef>
-              )[p.category] || Package;
-            const line = cart.lines.find((l) => l.sku === p.product_id);
-            return (
-              <article key={p.product_id}>
-                <div className={"producticon " + p.category}>
-                  <Icon size={22} />
-                </div>
-                <div className="desc">
-                  <small>
-                    {p.product_id} · {p.category}
-                  </small>
-                  <h3>{p.name}</h3>
-                  <small>
-                    {p.available} available · {money(p.price)} / pack
-                  </small>
                 </div>
                 <button
-                  className="icon"
-                  disabled={
-                    busy ||
-                    (line?.quantity ?? 0) >= 50 ||
-                    (!p.available && !!line)
-                  }
-                  aria-label={"Add " + p.name}
-                  onClick={() => {
-                    save(
-                      line
-                        ? cart.lines.map((l) =>
-                            l === line
-                              ? { sku: l.sku, quantity: l.quantity + 1 }
-                              : l,
-                          )
-                        : [...cart.lines, { sku: p.product_id, quantity: 1 }],
-                    );
-                    if (!p.available) expand(p.product_id);
-                  }}
+                  className="ghost"
+                  aria-label={"Remove " + p.name}
+                  onClick={() => save(cart.lines.filter((v) => v !== l))}
+                  style={{ padding: 5 }}
                 >
-                  <Plus size={16} />
+                  <Trash2 size={14} />
                 </button>
-              </article>
-            );
-          })}
-        </div>
-        {!matching.length && <p>No matching products.</p>}
-      </Panel>
-      <Panel title="Your basket" aside={<ShoppingBasket size={19} />}>
-        <fieldset disabled={busy}>
-          {cart.lines.map((l) => {
-            const p = products.get(l.sku)!;
-            return (
-              <div className="line" key={l.sku}>
-                <div className="between">
-                  <b>{p.name}</b>
-                  <button
-                    className="icon"
-                    aria-label={"Remove " + p.name}
-                    onClick={() => save(cart.lines.filter((v) => v !== l))}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-                <label>
-                  Quantity{" "}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--muted)" }}>
+                  Qty
                   <input
                     type="number"
                     min={1}
                     max={50}
+                    aria-label={`Basket quantity for ${p.name}`}
                     value={l.quantity}
+                    style={{ width: 60, padding: "4px 6px" }}
                     onChange={(e) => {
                       const n = Number(e.target.value);
                       if (Number.isInteger(n) && n >= 1 && n <= 50)
-                        save(
-                          cart.lines.map((v) =>
-                            v === l ? { sku: l.sku, quantity: n } : v,
-                          ),
-                        );
+                        save(cart.lines.map((v) => (v === l ? { sku: l.sku, quantity: n } : v)));
                     }}
                   />
                 </label>
-                {l.offer ? (
-                  <p>
-                    Accepted · {l.offer.units_needed} × {l.offer.name}{" "}
-                    <button
-                      onClick={() =>
-                        save(
-                          cart.lines.map((v) =>
-                            v === l ? { sku: l.sku, quantity: l.quantity } : v,
-                          ),
-                        )
-                      }
-                    >
-                      Undo
-                    </button>
-                  </p>
-                ) : (
-                  <button
-                    onClick={() => expand(expanded === l.sku ? "" : l.sku)}
-                  >
-                    View substitutes
-                  </button>
-                )}
-                {expanded === l.sku && !l.offer && (
-                  <Alternatives
-                    key={l.sku + l.quantity}
-                    line={l}
-                    revision={revision}
-                    accept={(o) => {
-                      save(
-                        cart.lines.map((v) =>
-                          v === l ? { ...v, offer: o } : v,
-                        ),
-                      );
-                      expand("");
-                    }}
-                  />
-                )}
-                {!l.offer && p.available < l.quantity && (
-                  <p>
-                    Insufficient stock. Reduce quantity or accept an
-                    alternative.
-                  </p>
-                )}
-              </div>
-            );
-          })}
-          {!cart.lines.length ? (
-            <p className="state">Your basket is empty.</p>
-          ) : (
-            <>
-              <div className="between">
-                <b>Total</b>
-                <strong>
-                  {money(
-                    cart.lines.reduce(
-                      (sum, l) =>
-                        sum +
-                        (l.offer?.total_price ??
-                          products.get(l.sku)!.price * l.quantity),
-                      0,
-                    ),
-                  )}
+                <strong className="tnum" style={{ fontSize: 13.5 }}>
+                  {money(l.offer?.total_price ?? p.price * l.quantity)}
                 </strong>
               </div>
-              <button
-                className="primary checkout"
-                disabled={
-                  busy ||
-                  cart.lines.some(
-                    (l) =>
-                      !l.offer && products.get(l.sku)!.available < l.quantity,
-                  )
-                }
-                onClick={checkout}
-              >
-                {busy ? "Placing order…" : "Place order"}
-              </button>
-            </>
-          )}
-        </fieldset>
-        {message && (
-          <p role="status" className="notice">
-            {message}
-          </p>
+
+              {l.offer ? (
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Badge tone="brand">
+                    Replacement accepted: {l.offer.units_needed} × {l.offer.name}
+                  </Badge>
+                  <button
+                    className="quick-btn"
+                    onClick={() =>
+                      save(cart.lines.map((v) => (v === l ? { sku: l.sku, quantity: l.quantity } : v)))
+                    }
+                  >
+                    Undo
+                  </button>
+                </div>
+              ) : (
+                <button onClick={() => setExpanded(expanded === l.sku ? "" : l.sku)}>
+                  {expanded === l.sku ? "Hide substitutes" : "Compare substitutes"}
+                </button>
+              )}
+
+              {expanded === l.sku && !l.offer && (
+                <Alternatives
+                  key={l.sku + l.quantity}
+                  line={l}
+                  originalProduct={p}
+                  revision={revision}
+                  accept={(o) => {
+                    save(cart.lines.map((v) => (v === l ? { ...v, offer: o } : v)));
+                    setExpanded("");
+                  }}
+                />
+              )}
+
+              {!l.offer && p.available < l.quantity && (
+                <Badge tone="critical">
+                  Only {p.available} avail — accept substitute or lower qty
+                </Badge>
+              )}
+            </div>
+          );
+        })}
+
+        {!cart.lines.length ? (
+          <p className="state">Your basket is empty. Add products from the catalog to begin checkout.</p>
+        ) : (
+          <div className="form-stack" style={{ marginTop: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="product-meta">Order total</span>
+              <strong className="tnum" style={{ fontSize: 17 }}>
+                {money(orderTotal)}
+              </strong>
+            </div>
+            <button
+              className="primary"
+              style={{ width: "100%" }}
+              disabled={
+                busy ||
+                cart.lines.some((l) => {
+                  const p = products.get(l.sku);
+                  return !l.offer && (!p || p.available < l.quantity);
+                })
+              }
+              onClick={checkout}
+            >
+              {busy ? "Placing order…" : "Place order"}
+            </button>
+          </div>
         )}
-      </Panel>
+      </fieldset>
+      {message && (
+        <div className="notice-bar" role="status" style={{ marginTop: 12, marginBottom: 0 }}>
+          {message}
+        </div>
+      )}
+    </Panel>
+  );
+
+  return (
+    <>
+      <div className="store-bar">
+        <nav className="store-cats" aria-label="Product categories">
+          {categories.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              className={catFilter === cat ? "active" : ""}
+              onClick={() => setCatFilter(cat)}
+            >
+              {cat === "all" ? "All items" : cat}
+            </button>
+          ))}
+        </nav>
+
+        <div className="topbar-right">
+          <div className="search-box" style={{ minWidth: 220 }}>
+            <Search size={14} />
+            <input
+              aria-label="Search products"
+              placeholder="Search items, brand, SKU…"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </div>
+          <button
+            className={assistantOpen ? "primary" : ""}
+            onClick={() => setAssistantOpen((o) => !o)}
+          >
+            <MessageSquare size={14} /> Shopping Assistant
+          </button>
+        </div>
+      </div>
+
+      <div className="workspace-body">
+        <main className="page-container">
+          <div className="page-header">
+            <div>
+              <p className="breadcrumb">Storefront / Synthetic Grocery Catalog</p>
+              <h1>Store Catalog</h1>
+              <p className="page-desc">
+                {matching.length} synthetic SKUs available for local dispatch · explicit substitute confirmation before checkout.
+              </p>
+            </div>
+          </div>
+
+          <div className="shop-layout">
+            <div>
+              {matching.length ? (
+                <div className="product-grid">
+                  {matching.map((p) => {
+                    const qty = cardQty[p.product_id] ?? 1;
+                    const oos = p.available <= 0;
+                    return (
+                      <article className="product-card" key={p.product_id}>
+                        <div className="product-card-top">
+                          <span className="sku-code" style={{ color: "var(--muted)", fontSize: 11 }}>
+                            {p.product_id} · {p.category}
+                          </span>
+                          <Badge tone={oos ? "critical" : p.available <= 5 ? "warn" : "brand"}>
+                            {oos ? "Out of stock" : `${p.available} avail`}
+                          </Badge>
+                        </div>
+
+                        <div>
+                          <h3>{p.name}</h3>
+                          <div className="product-meta" style={{ marginTop: 3 }}>
+                            {p.brand} · Pack size: <strong style={{ color: "var(--text)" }}>{p.quantity}</strong>
+                          </div>
+                          {p.dietary_tags && p.dietary_tags.length > 0 && (
+                            <div className="product-meta" style={{ marginTop: 2 }}>
+                              {p.dietary_tags.join(" · ")}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="product-price-row">
+                          <strong>{money(p.price)}</strong>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50}
+                              aria-label={`Quantity for ${p.name}`}
+                              value={qty}
+                              style={{ width: 52, padding: "5px 6px" }}
+                              onChange={(e) => {
+                                const v = Math.min(50, Math.max(1, Number(e.target.value) || 1));
+                                setCardQty({ ...cardQty, [p.product_id]: v });
+                              }}
+                            />
+                            <button
+                              className={oos ? "" : "primary"}
+                              disabled={busy}
+                              aria-label={oos ? `Compare substitutes for ${p.name}` : `Add ${p.name}`}
+                              onClick={() => {
+                                const existing = cart.lines.find((l) => l.sku === p.product_id);
+                                const nextQty = existing ? Math.min(50, existing.quantity + qty) : qty;
+                                save(
+                                  existing
+                                    ? cart.lines.map((l) =>
+                                        l.sku === p.product_id ? { sku: l.sku, quantity: nextQty } : l,
+                                      )
+                                    : [...cart.lines, { sku: p.product_id, quantity: nextQty }],
+                                );
+                                if (oos) setExpanded(p.product_id);
+                              }}
+                            >
+                              <Plus size={13} /> {oos ? "Substitute" : "Add"}
+                            </button>
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : (
+                <Panel title="Catalog search">
+                  <p className="state">No products match your search or category filter.</p>
+                </Panel>
+              )}
+            </div>
+
+            <div>{basketPanel}</div>
+          </div>
+        </main>
+
+        {assistantOpen && (
+          <aside className="assistant-drawer" aria-label="Shopping Assistant">
+            <div className="drawer-head">
+              <div>
+                <strong style={{ fontSize: 13 }}>Shopping Assistant</strong>
+                <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                  {aiStatus?.enabled && aiStatus?.model_available
+                    ? `Read-only · Gemini (${aiStatus.model})`
+                    : `Read-only · Fallback (${aiStatus?.reason || "disabled"})`}
+                </div>
+              </div>
+              <button
+                className="ghost"
+                onClick={() => setAssistantOpen(false)}
+                aria-label="Close shopping assistant"
+                style={{ padding: 5 }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="drawer-body">
+              <div className="quick-actions">
+                {[
+                  "2 packs of vegan bread under $8",
+                  "1 organic yogurt",
+                  "vegan eggs under $6",
+                ].map((ex) => (
+                  <button
+                    type="button"
+                    className="quick-btn"
+                    key={ex}
+                    disabled={asking}
+                    onClick={() => {
+                      setPrompt(ex);
+                      askCustomerAssistant(ex);
+                    }}
+                  >
+                    {ex}
+                  </button>
+                ))}
+              </div>
+
+              {!reply && !askError && (
+                <p className="product-meta">
+                  Describe product type, quantity, budget, and dietary constraints. Recommendations require your explicit basket confirmation.
+                </p>
+              )}
+
+              {askError && <p className="state-error">{askError}</p>}
+
+              {reply && (
+                <div className="form-stack">
+                  <div className="msg-entry msg-assistant">
+                    <div className="msg-role">
+                      <span>Recommendation</span>
+                      <span>
+                        {reply.mode === "gemini" ? `Gemini · ${reply.model || "active"}` : "Fallback"}
+                      </span>
+                    </div>
+                    <p>{reply.message}</p>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                      {reply.intent.product_type && <Badge>type: {reply.intent.product_type}</Badge>}
+                      <Badge>qty: {reply.intent.quantity}</Badge>
+                      {reply.intent.max_budget !== null && (
+                        <Badge>budget: {money(reply.intent.max_budget)}</Badge>
+                      )}
+                      {reply.intent.dietary_tags.map((t) => (
+                        <Badge key={t} tone="info">
+                          {t}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+
+                  {reply.action_notice && <div className="notice-bar">{reply.action_notice}</div>}
+
+                  {reply.primary_matches.map((m) => (
+                    <div className="sub-option" key={m.product_id}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <strong style={{ fontSize: 12.5 }}>{m.name}</strong>
+                        <Badge tone={m.in_stock_for_request ? "brand" : "warn"}>
+                          {m.available} avail
+                        </Badge>
+                      </div>
+                      <small className="product-meta tnum">
+                        {m.product_id} · {money(m.unit_price)}/pack · Total: {money(m.total_price)}
+                      </small>
+                      <button
+                        className="primary"
+                        disabled={!m.in_stock_for_request || busy}
+                        onClick={() => addFromAssistant(m.product_id, m.requested_units)}
+                      >
+                        {m.in_stock_for_request ? "Add to basket" : "Insufficient stock"}
+                      </button>
+                    </div>
+                  ))}
+
+                  {reply.substitutes.map((s) => (
+                    <div className="sub-option" key={s.product_id}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                        <strong style={{ fontSize: 12.5 }}>Substitute: {s.name}</strong>
+                        <Badge tone="info">{s.units_needed} pack(s)</Badge>
+                      </div>
+                      <small className="product-meta">{s.reason}</small>
+                      <button
+                        className="primary"
+                        disabled={busy}
+                        onClick={() =>
+                          addFromAssistant(s.anchor_sku, reply.intent.quantity, {
+                            product_id: s.product_id,
+                            name: s.name,
+                            units_needed: s.units_needed,
+                            total_price: s.total_price,
+                          })
+                        }
+                      >
+                        Add substitute to basket
+                      </button>
+                    </div>
+                  ))}
+
+                  <small className="product-meta">{reply.approval_note}</small>
+                </div>
+              )}
+            </div>
+
+            <form
+              className="drawer-foot"
+              onSubmit={(e) => {
+                e.preventDefault();
+                askCustomerAssistant(prompt);
+              }}
+            >
+              <input
+                aria-label="Ask shopping assistant"
+                placeholder="e.g., 2 packs vegan bread under $8…"
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                disabled={asking}
+              />
+              <button
+                className="primary"
+                disabled={asking || !prompt.trim()}
+                aria-label="Find options"
+              >
+                <Send size={13} />
+              </button>
+            </form>
+          </aside>
+        )}
       </div>
     </>
   );

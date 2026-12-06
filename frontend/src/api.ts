@@ -26,6 +26,7 @@ export async function api<T>(
   }
   return response.json();
 }
+
 export function useData<T>(path: string, revision = 0) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState("");
@@ -44,24 +45,67 @@ export function useData<T>(path: string, revision = 0) {
   }, [path, revision]);
   return { data, error };
 }
+
 export type Product = {
   product_id: string;
   name: string;
   category: string;
   product_type: string;
   price: number;
+  cost: number;
+  quantity: number;
   available: number;
   brand: string;
+  dietary_tags?: string[];
+  shelf_life_days?: number;
+  reorder_point?: number;
 };
+
 export type Health = {
   status: string;
   environment: string;
   store: string;
   simulation_hour: number;
 };
-export const money = (n: number) =>
-  n.toLocaleString("en-US", {
+
+export type AssistantStatus = {
+  enabled: boolean;
+  configured: boolean;
+  model: string;
+  model_available: boolean;
+  reason: string | null;
+};
+
+export const money = (n: number | null | undefined) => {
+  const val = Number.isFinite(Number(n)) ? Number(n) : 0;
+  const formatted = Math.abs(val).toLocaleString("en-US", {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-export const pct = (n: number) => (100 * n).toFixed(1) + "%";
+  return val < 0 ? "-$" + formatted : "$" + formatted;
+};
+
+export const signedMoney = (n: number | null | undefined) => {
+  const val = Number.isFinite(Number(n)) ? Number(n) : 0;
+  if (val > 0) return "+" + money(val);
+  return money(val);
+};
+
+export const moneyPlain = (n: number | null | undefined) => {
+  const val = Number.isFinite(Number(n)) ? Number(n) : 0;
+  return val.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+};
+
+export const pct = (n: number | null | undefined) => {
+  const val = Number.isFinite(Number(n)) ? Number(n) : 0;
+  return (100 * val).toFixed(1) + "%";
+};
+
+export const signedPp = (n: number | null | undefined) => {
+  const val = (Number.isFinite(Number(n)) ? Number(n) : 0) * 100;
+  const sign = val > 0 ? "+" : "";
+  return `${sign}${val.toFixed(2)} pp`;
+};
