@@ -1,4 +1,4 @@
-﻿from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
@@ -20,12 +20,13 @@ def payload(*lines):
 
 def test_reads_and_preview(client):
     for path in ("health","overview","products","inventory","orders","forecasts","risks",
-                 "basket/associations/24852","evaluation"):
+                 "basket/associations/24852","evaluation","evaluation/comprehensive"):
         assert client.get("/api/" + path).status_code == 200, path
     before = client.get("/api/inventory").json()
-    plan = client.post("/api/optimization", json={"budget": 10}).json()
-    assert plan["preview"] and plan["solver_status"] and plan["procurement_spend"] <= 10
-    assert not plan["constraint_violations"]
+    for pol in ("joint", "greedy", "v2"):
+        plan = client.post("/api/optimization", json={"budget": 10, "policy": pol}).json()
+        assert plan["preview"] and plan["solver_status"] and plan["procurement_spend"] <= 10
+        assert not plan["constraint_violations"]
     assert before == client.get("/api/inventory").json()
     assert client.post("/api/optimization", json={"acceptance": 2}).status_code == 422
 

@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from threading import Lock
 from tempfile import TemporaryDirectory
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Query
@@ -46,6 +46,7 @@ class Planning(Input):
     acceptance: float = Field(default=0.65, ge=0, le=1)
     lead_hours: int = Field(default=12, ge=1, le=24)
     time_limit: float = Field(default=1, gt=0, le=3)
+    policy: Literal["joint", "greedy", "v2"] = "joint"
 
 
 class Advance(Input):
@@ -276,9 +277,27 @@ def create_app(directory: Path | None = None):
     @app.post("/api/optimization")
     def preview(body: Planning):
         with session() as conn:
-            problem = optimization.build_problem(conn, STORE, clock(conn), scores(conn, body.acceptance)["sku_risks"],
-                        app.state.subs, budget=body.budget, lead_hours=body.lead_hours, acceptance=body.acceptance)
-        return dict(preview=True, **optimization.optimize(problem, time_limit=body.time_limit))
+            problem = optimization.build_problem(
+                conn,
+                STORE,
+                clock(conn),
+                scores(conn, body.acceptance)["sku_risks"],
+                app.state.subs,
+                budget=body.budget,
+                lead_hours=body.lead_hours,
+                acceptance=body.acceptance,
+                basket_context=(body.policy == "v2"),
+            )
+        return dict(
+            preview=True,
+            policy=body.policy,
+            **optimization.optimize(
+                problem,
+                policy=body.policy,
+                time_limit=body.time_limit,
+                service=optimization.ServicePolicy() if body.policy == "v2" else None,
+            ),
+        )
 
     @app.get("/api/evaluation")
     def evaluation():
@@ -286,6 +305,13 @@ def create_app(directory: Path | None = None):
             return json.loads((ROOT / "artifacts/evaluation/quick/summary.json").read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
             raise HTTPException(503, "Stage 09 quick results unavailable") from exc
+
+    @app.get("/api/evaluation/comprehensive")
+    def evaluation_comprehensive():
+        try:
+            return json.loads((ROOT / "artifacts/evaluation/comprehensive/summary.json").read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise HTTPException(503, "Stage 14 comprehensive results unavailable") from exc
 
     @app.get("/api/assistant/status")
     def assistant_status():
