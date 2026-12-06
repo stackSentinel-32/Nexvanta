@@ -144,3 +144,19 @@ Run `python -m src.evaluation quick` for seeds 42, 43 and 44, a common one-day s
 Quick mode also runs three fixed BARC variants on the first seed: a 2.00 unmet-unit penalty (default 0.25), zero basket utility, and independent-risk subset ranking. Direct-demand reserves remain active in the ranking ablation. Extended mode uses 14 days and evaluates variants on every seed. Both accept `--days`, `--seeds`, `--warmup`, `--solver-limit` and `--output`.
 
 Results under `artifacts/evaluation/<mode>/` include per-run metrics, paired differences, summary statistics and a profit/fulfilment plot. Procurement measures order commitments. Profit uses sold-unit costs. The induced-stockout count covers earlier substitute reservations in the same basket that suffice to explain a later shortage. Cross-order attribution is unresolved.
+
+## Stage 10 ? Local operations console
+
+From the project root, launch the API and React frontend in separate PowerShell terminals.
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+```powershell
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run dev
+```
+
+Open http://127.0.0.1:5173 for the console or http://127.0.0.1:8000/docs for the API. The API seeds a persistent demo copy in `artifacts/demo/console.sqlite` from the existing two-day synthetic store snapshot. The simulation clock stays at hour 48. Orders change the demo ledger and optimization returns a preview. Experimental Results reads the saved Stage 09 quick summary. Basket associations use the separate Instacart benchmark namespace.

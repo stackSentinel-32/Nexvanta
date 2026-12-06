@@ -1,0 +1,223 @@
+﻿"""Local synthetic operations console. All mutations target the demo copy."""
+import json
+import os
+import sqlite3
+from contextlib import asynccontextmanager, closing, contextmanager
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+
+from src import basket, database as db, optimization, risk
+from src.recommendation import recommend_substitutes
+from src.simulator import build_catalog_similarity_fn
+
+ROOT = Path(__file__).resolve().parents[1]
+STORE = "STORE_01"
+HOUR = 48
+SOURCE = ROOT / "dataset/synthetic/dark_store_1s_2d_seed42.sqlite"
+Sku = Annotated[str, Field(pattern=r"^SYN_[0-9]{3}$")]
+Units = Annotated[int, Field(strict=True, ge=1, le=50)]
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+
+class Line(Input):
+    sku: Sku
+    quantity: Units
+    accepted_substitute: Sku | None = None
+
+
+class Checkout(Input):
+    request_id: UUID
+    lines: list[Line] = Field(min_length=1, max_length=30)
+
+
+class Planning(Input):
+    budget: float = Field(default=60, ge=0, le=1000)
+    acceptance: float = Field(default=0.65, ge=0, le=1)
+    lead_hours: int = Field(default=12, ge=1, le=24)
+    time_limit: float = Field(default=1, gt=0, le=3)
+
+
+def create_app(directory: Path | None = None):
+    path = (directory or Path(os.getenv("STOCKRESCUE_DEMO_DIR", ROOT / "artifacts/demo"))) / "console.sqlite"
+    risk_cache = {}
+    risk_lock = Lock()
+
+    @contextmanager
+    def session(write=False):
+        with closing(db.get_connection(path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield conn
+
+    @asynccontextmanager
+    async def lifespan(app):
+        with closing(db.get_connection(path)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='products'").fetchone():
+                with closing(sqlite3.connect(SOURCE.as_uri() + "?mode=ro", uri=True)) as source:
+                    source.backup(conn)
+            db.expire_batches(conn, STORE, HOUR)
+            catalog, app.state.subs = risk._build_catalog_and_substitutes(conn)
+            app.state.catalog = {p["product_id"]: p for p in catalog}
+            app.state.similarity = build_catalog_similarity_fn(catalog)
+        yield
+
+    app = FastAPI(title="StockRescue synthetic store", lifespan=lifespan)
+
+    def product(sku):
+        if sku not in app.state.catalog:
+            raise HTTPException(404, "Unknown synthetic SKU")
+        return app.state.catalog[sku]
+
+    def recommendations(conn, sku, units):
+        return recommend_substitutes(product(sku), list(app.state.catalog.values()),
+                                     db.get_available_inventory(conn, STORE),
+                                     {"requested_units": units, "allow_multipack": True},
+                                     similarity_fn=app.state.similarity, top_k=10)
+
+    def scores(conn, acceptance):
+        revision = conn.execute("SELECT MAX(event_id) FROM inventory_events").fetchone()[0]
+        key = (revision, acceptance)
+        with risk_lock:
+            if key not in risk_cache:
+                result = risk.predict_cascading_risk(conn, STORE, HOUR, n_scenarios=8,
+                            substitute_acceptance_prob=acceptance, substitute_map=app.state.subs)
+                if len(risk_cache) >= 4:
+                    risk_cache.clear()
+                risk_cache[key] = result
+            return risk_cache[key]
+
+    @app.get("/api/health")
+    def health():
+        with session() as conn:
+            conn.execute("SELECT 1").fetchone()
+        return dict(status="online", environment="Synthetic", store=STORE, simulation_hour=HOUR)
+
+    @app.get("/api/products")
+    def products():
+        with session() as conn:
+            stock = db.get_available_inventory(conn, STORE)
+        return [dict(p, available=stock.get(s, 0)) for s, p in app.state.catalog.items()]
+
+    @app.get("/api/inventory")
+    def inventory():
+        with session() as conn:
+            available = db.get_available_inventory(conn, STORE)
+            levels = db.get_on_hand_and_on_order(conn, STORE)
+        return [dict(sku=s, name=p["name"], reorder_point=p["reorder_point"],
+                     available=available.get(s, 0), on_hand=levels.get(s, (0, 0))[0],
+                     on_order=levels.get(s, (0, 0))[1]) for s, p in app.state.catalog.items()]
+
+    @app.get("/api/overview")
+    def overview():
+        with session() as conn:
+            totals = dict(conn.execute("""SELECT COUNT(*) orders, SUM(status='completed') completed,
+                ROUND(SUM(fulfilled_total_value),2) revenue FROM orders WHERE store_id=?""",(STORE,)).fetchone())
+            hourly = conn.execute("""SELECT CAST(sim_time AS INTEGER) hour, SUM(requested_qty) requested,
+                SUM(requested_qty-unmet_qty) served FROM orders JOIN order_items USING(order_id)
+                WHERE store_id=? GROUP BY 1 ORDER BY 1""",(STORE,)).fetchall()
+            stock = db.get_available_inventory(conn, STORE)
+        return dict(**totals, available=sum(stock.values()), skus=len(app.state.catalog),
+                    hourly=[dict(r) for r in hourly])
+
+    @app.get("/api/orders")
+    def orders(limit: int = Query(20, ge=1, le=100)):
+        with session() as conn:
+            return [dict(r) for r in conn.execute("""SELECT * FROM orders WHERE store_id=?
+                        ORDER BY sim_time DESC,rowid DESC LIMIT ?""", (STORE, limit))]
+
+    @app.get("/api/recommendations/{sku}")
+    def recommend(sku: Sku, quantity: int = Query(1, ge=1, le=50)):
+        with session() as conn:
+            return recommendations(conn, sku, quantity)
+
+    @app.post("/api/orders", status_code=201)
+    def checkout(body: Checkout):
+        oid = str(body.request_id)
+        if len({line.sku for line in body.lines}) != len(body.lines):
+            raise HTTPException(422, "Combine duplicate SKUs in one line")
+        with session(True) as conn:
+            prior = conn.execute("SELECT * FROM orders WHERE order_id=?", (oid,)).fetchone()
+            if prior:
+                saved = sorted(tuple(r) for r in conn.execute("""SELECT requested_sku_id, requested_qty,
+                    fulfilled_sku_id FROM order_items WHERE order_id=?""",(oid,)))
+                if saved != sorted((l.sku,l.quantity,l.accepted_substitute or l.sku) for l in body.lines):
+                    raise HTTPException(409, "Request ID already used for another basket")
+                return dict(prior)
+            items, allocations = [], []
+            requested = total = 0.0
+            for line in body.lines:
+                original = product(line.sku)
+                supplied = original
+                units = line.quantity
+                if line.accepted_substitute is not None:
+                    offers = recommendations(conn, line.sku, units)
+                    offer = next((o for o in offers if o["product_id"] == line.accepted_substitute), None)
+                    if offer is None:
+                        raise HTTPException(409, "Accepted substitute is incompatible or unavailable")
+                    supplied = product(line.accepted_substitute)
+                    units = offer["units_needed"]
+                sku = supplied["product_id"]
+                try:
+                    allocations.append((sku, db.reserve_stock(conn, STORE, sku, units, HOUR)))
+                except ValueError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+                requested += line.quantity * original["price"]
+                total += units * supplied["price"]
+                items.append(dict(requested_sku_id=line.sku, fulfilled_sku_id=sku, requested_qty=line.quantity,
+                                  fulfilled_qty=units, unmet_qty=0, is_substituted=int(line.sku != sku),
+                                  unit_price=supplied["price"], unit_cost=supplied["cost"],
+                                  outcome="substituted" if line.accepted_substitute else "fulfilled"))
+            order = dict(order_id=oid, store_id=STORE, sim_time=HOUR, status="completed",
+                         requested_total_value=round(requested,2), fulfilled_total_value=round(total,2))
+            db.finalize_order_atomically(conn, order, items, allocations, commit=True)
+            return order
+
+    @app.get("/api/forecasts")
+    def forecasts():
+        with session() as conn:
+            history = risk.extract_hourly_requested_demand(conn, STORE, HOUR)
+        means = risk.forecast_hourly_demand(history, HOUR, 24)
+        return {sku: values.tolist() for sku, values in means.items()}
+
+    @lru_cache(maxsize=1)
+    def graph():
+        return basket.load_association_graph()[0]
+
+    @app.get("/api/basket/associations/{product_id}")
+    def associations(product_id: int):
+        try:
+            rows = basket.get_associated_products(graph(), product_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(503, "Basket benchmark artifacts unavailable") from exc
+        return dict(source="Instacart benchmark", associations=rows.to_dict("records"))
+
+    @app.get("/api/risks")
+    def risks():
+        with session() as conn:
+            return scores(conn, 0.65)
+
+    @app.post("/api/optimization")
+    def preview(body: Planning):
+        with session() as conn:
+            problem = optimization.build_problem(conn, STORE, HOUR, scores(conn, body.acceptance)["sku_risks"],
+                        app.state.subs, budget=body.budget, lead_hours=body.lead_hours, acceptance=body.acceptance)
+        return dict(preview=True, **optimization.optimize(problem, time_limit=body.time_limit))
+
+    @app.get("/api/evaluation")
+    def evaluation():
+        try:
+            return json.loads((ROOT / "artifacts/evaluation/quick/summary.json").read_text(encoding="utf-8"))
+        except FileNotFoundError as exc:
+            raise HTTPException(503, "Stage 09 quick results unavailable") from exc
+    return app
+
+
+app = create_app()

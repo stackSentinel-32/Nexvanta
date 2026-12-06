@@ -22,3 +22,5 @@ artifacts/
 *.tmp.parquet
 
 *.pyc
+frontend/node_modules/
+frontend/dist/
