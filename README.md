@@ -215,3 +215,19 @@ Run a bounded smoke check or the full 72-run multi-scenario comparison (plus dev
 ```
 
 `comprehensive` freezes 60 SKUs, 1 warm-up day, 7 scored days, seeds `42 43 44`, and a 3.0s solver limit across all four scenarios (`normal`, `demand-surge`, `supplier-disruption`, `perishable-inventory`) and six policies (`none`, `similarity`, `inventory`, `greedy`, `barc`, `barc-v2`). Bounded V2 ablations and sensitivity runs execute separately on development seed `41` (`1+2` days). Outputs are written under `artifacts/evaluation/comprehensive/` (`checkpoint.jsonl`, `runs.csv`, `scenario_summary.csv`, `paired_differences.csv`, `paired_summary.csv`, `ablation_seed41.csv`, `comparison.png`, `summary.json`) without modifying earlier stage artifacts. Re-running the command resumes from `checkpoint.jsonl` and skips completed matching runs; pass `--overwrite` to restart from scratch. Cascade stockout metrics reflect conditional batch-accounting indicators and matched counterfactual differences rather than proven single-order causality.
+
+## Stage 15: Read-only GenAI assistants (Google Gemini API)
+
+Customer Shopping includes a natural-language **Shopping assistant** (extracting validated product type, quantity, budget, dietary restrictions, and substitution preferences into live catalog/substitute lookups with explicit approval before checkout), and the sidebar includes a **Manager Assistant** explaining live inventory, 24h forecasts, cascading stockout risks, BARC V1 preview decisions, and Stage 09/14 experimental policy trade-offs (keeping BARC V1 as recommended and BARC V2 as experimental).
+
+Copy `.env.example` to `.env` in the project root and configure your Gemini settings (credentials stay backend-only; deterministic grounded fallbacks run automatically if `GENAI_ENABLED=false`, quota is exhausted, or any API/network/validation error occurs):
+
+```powershell
+Copy-Item .env.example .env
+# Edit .env: GEMINI_API_KEY, GEMINI_MODEL, GENAI_ENABLED,
+# GENAI_TIMEOUT_SECONDS=15, GENAI_MAX_OUTPUT_TOKENS=512, GENAI_MAX_CALLS_PER_MINUTE=8
+.\.venv\Scripts\python.exe -m uvicorn src.api:app --host 127.0.0.1 --port 8000
+npm.cmd --prefix frontend run dev
+```
+
+All assistant endpoints (`/api/assistant/status`, `/api/assistant/customer`, `/api/assistant/manager`) run with SQLite `PRAGMA query_only = ON`, bound input length/output tokens/rate/retries, and never place orders or mutate stock.
